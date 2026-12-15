@@ -67,7 +67,7 @@ jobs:
           docker run --rm \
             --volume "$PWD:/build" nomad-vercel-builder \
             make release TARGETS="$TARGET" CGO_ENABLED=1 \
-              GO_TAGS="release ui hashicorpmetrics codegen_generated" GO_LDFLAGS="$ldflags"
+              GO_TAGS="release ui codegen_generated" GO_LDFLAGS="$ldflags"
       - name: Stage release ZIP
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
