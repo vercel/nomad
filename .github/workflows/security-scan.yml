@@ -73,18 +73,3 @@ jobs:
         uses: github/codeql-action/upload-sarif@c35d1b164463ee62a100735382aaaa525c5d3496 # codeql-bundle-v2.25.6
         with:
           sarif_file: results.sarif
-
-  handle-failure:
-    permissions:
-      contents: read
-      id-token: write
-    needs:
-      - scan
-    if: always() && github.event_name == 'push' && contains(needs.*.result, 'failure')
-    uses: ./.github/workflows/test-failure-notification.yml
-    secrets: inherit
-    with:
-      actor: ${{ github.triggering_actor }}
-      git-branch: ${{ github.ref_name }}
-      workflow-run-id: ${{ github.run_id }}
-      workflow-name: ${{ github.workflow }}
