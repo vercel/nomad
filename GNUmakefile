@@ -124,7 +124,7 @@ endef
 $(foreach t,$(ALL_TARGETS),$(eval $(call makePackageTarget,$(t))))
 
 .PHONY: bootstrap
-bootstrap: deps lint-deps git-hooks # Install all dependencies
+bootstrap: deps lint-deps # Install all dependencies
 
 .PHONY: deps
 deps:  ## Install build and development dependencies
@@ -148,13 +148,6 @@ lint-deps: ## Install linter dependencies
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
 	go install github.com/client9/misspell/cmd/misspell@v0.3.4
 	go install github.com/hashicorp/go-hclog/hclogvet@bd6194f1f5b126dbad2a3fdf3b9b6556cc3496c3
-
-.PHONY: git-hooks
-git-dir = $(shell git rev-parse --git-dir)
-git-hooks: $(git-dir)/hooks/pre-push
-$(git-dir)/hooks/%: dev/hooks/%
-	cp $^ $@
-	chmod 755 $@
 
 .PHONY: check
 check: ## Lint the source code
