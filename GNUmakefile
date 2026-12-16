@@ -485,16 +485,6 @@ cl: ## Create a new Changelog entry
 test: GOTEST_RERUN_FAILS = 0
 test: test-nomad
 
-.PHONY: copywriteheaders
-copywriteheaders:
-	copywrite headers --plan
-	# Special case for MPL headers in /api, /drivers/shared, /plugins, /jobspec, /jobspec2, and /demo
-	cd api && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd drivers/shared && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd plugins && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd jobspec2 && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd demo && $(CURDIR)/scripts/copywrite-exceptions.sh
-
 .PHONY: cni
 cni: ## Install CNI plugins. Run this as root.
 	@# Detect architecture: x86_64 -> amd64, aarch64 -> arm64
