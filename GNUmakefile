@@ -147,7 +147,7 @@ lint-deps: ## Install linter dependencies
 	@echo "==> Updating linter dependencies..."
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 	go install github.com/client9/misspell/cmd/misspell@v0.3.4
-	go install github.com/hashicorp/go-hclog/hclogvet@bd6194f1f5b126dbad2a3fdf3b9b6556cc3496c3
+	go install github.com/hashicorp/go-hclog/hclogvet@ac91e5d76395252fa5d879cd3bc5fc1617692fa7
 
 .PHONY: check
 check: ## Lint the source code
