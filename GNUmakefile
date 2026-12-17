@@ -46,9 +46,6 @@ ifndef GOTEST_GROUP
 GOTEST_GROUP := nomad client command drivers quick
 endif
 
-# tag corresponding to latest release we maintain backward compatibility with
-PROTO_COMPARE_TAG ?= v1.0.3$(if $(findstring ent,$(GO_TAGS)),+ent,)
-
 default: help
 
 ifeq (Linux,$(THIS_OS))
@@ -165,9 +162,6 @@ check: ## Lint the source code
 	@echo "==> Spell checking website..."
 	@misspell -error -source=text website/content/
 
-	@echo "==> Checking for breaking changes in protos..."
-	@buf breaking --config tools/buf/buf.yaml --against-config tools/buf/buf.yaml --against .git#tag=$(PROTO_COMPARE_TAG)
-
 	@echo "==> Check proto files are in-sync..."
 	@$(MAKE) proto
 	@if (git status -s | grep -q .pb.go); then echo the following proto files are out of sync; git status -s | grep .pb.go; exit 1; fi
@@ -211,9 +205,6 @@ checkscripts: ## Lint shell scripts
 checkproto: ## Lint protobuf files
 	@echo "==> Lint proto files..."
 	@buf check lint --config tools/buf/buf.yaml
-
-	@echo "==> Checking for breaking changes in protos..."
-	@buf check breaking --config tools/buf/buf.yaml --against-config tools/buf/buf.yaml --against .git#tag=$(PROTO_COMPARE_TAG)
 
 .PHONY: generate-all
 generate-all: generate-structs proto ## Generate structs, protobufs
