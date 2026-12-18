@@ -30,9 +30,6 @@ jobs:
 
   handle-failure:
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      id-token: write
     needs:
       - property-tests
     if: always() && github.event_name == 'push' && contains(needs.*.result, 'failure')
@@ -42,13 +39,5 @@ jobs:
           name: property-test-failures
           path: ./scheduler/reconciler/testdata
 
-      - uses: ./.github/workflows/test-failure-notification.yml
-        with:
-          actor: ${{ github.triggering_actor }}
-          git-branch: ${{ github.ref_name }}
-          workflow-run-id: ${{ github.run_id }}
-          workflow-name: ${{ github.workflow }}
-
 permissions:
   contents: read
-  id-token: write

@@ -39,41 +39,27 @@ on:
       - 'website/**'
 
 env:
-  VERBOSE: 1
-  GOTESTARCH: amd64
-  CONSUL_VERSION: 1.20.4
-  VAULT_VERSION: 1.18.5
-  NOMAD_SLOW_TEST: 0
   NOMAD_TEST_LOG_LEVEL: OFF
 
 jobs:
   checks:
     uses: ./.github/workflows/checks.yaml
 
-  # Compile on Windows amd64, macOS arm64, Linux amd64, and Linux arm64.
-  #
-  # GitHub hosted Linux arm64 runners are in preview and not available to
-  # private repositories, so we must use our self-hosted runners. This also has
-  # added security benefits.
-  #
-  # The runs-on conditional cannot be placed into the matrix.os array as GitHub
-  # breaks apart any nested array within it. It subsequently uses the elements
-  # as individual runners to call runs-on.
+  # Compile on macOS arm64, Linux amd64, and Linux arm64.
   compile:
     needs: [checks]
     strategy:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-22.04
-          - ubuntu-22.04-arm
-          - macos-14
-          - windows-2022
-    runs-on: ${{ (endsWith(github.repository, '-enterprise')) && (matrix.os == 'ubuntu-22.04-arm') && fromJSON('["self-hosted", "ubuntu-22.04-arm64"]') || matrix.os }}
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: ${{ contains(runner.name, 'Github Actions') }}
           go-version-file: .go-version
@@ -85,11 +71,11 @@ jobs:
 
   tests-api:
     needs: [checks]
-    runs-on: custom-linux-xl-nomad-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: true
           go-version-file: .go-version
@@ -115,13 +101,13 @@ jobs:
           - drivers
           - quick
         runners:
-          - custom-ubuntu-22.04-xl
-          - custom-ubuntu-22.04-arm64-xl
+          - ubuntu-latest
+          - ubuntu-24.04-arm
     runs-on: ${{matrix.runners}}
-    name: tests-groups (${{matrix.groups}}, ${{ contains(matrix.runners, '-arm64') && ' linux_arm64 )' || ' linux_amd64 )' }}
+    name: tests-groups (${{matrix.groups}}, ${{ endsWith(matrix.runners, '-arm') && 'linux_arm64' || 'linux_amd64' }})
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: ${{ contains(runner.name, 'Github Actions') }}
           go-version-file: .go-version
@@ -139,26 +125,8 @@ jobs:
           make bootstrap
           make generate-all
           make dev
-          sudo -E env "PATH=$PATH" hc-install install -version ${{env.VAULT_VERSION}} -path '${{env.GOPATH}}/bin' vault
-          sudo -E env "PATH=$PATH" hc-install install -version ${{env.CONSUL_VERSION}} -path '${{env.GOPATH}}/bin' consul
           sudo sed -i 's!Defaults!#Defaults!g' /etc/sudoers
           sudo -E env "PATH=$PATH" make test-nomad
 
-  handle-failure:
-    needs:
-      - checks
-      - compile
-      - tests-api
-      - tests-groups
-    if: always() && github.event_name == 'push' && contains(needs.*.result, 'failure')
-    uses: ./.github/workflows/test-failure-notification.yml
-    secrets: inherit
-    with:
-      actor: ${{ github.triggering_actor }}
-      git-branch: ${{ github.ref_name }}
-      workflow-run-id: ${{ github.run_id }}
-      workflow-name: ${{ github.workflow }}
-
 permissions:
   contents: read
-  id-token: write

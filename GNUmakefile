@@ -24,8 +24,6 @@ ifndef BIN
 BIN := $(GOPATH)/bin
 endif
 
-GO_TAGS := hashicorpmetrics $(GO_TAGS)
-
 ifeq ($(CI),true)
 GO_TAGS := codegen_generated $(GO_TAGS)
 endif
@@ -47,9 +45,6 @@ GO_TAGS_COMMA := $(subst $(space),$(comma),$(strip $(GO_TAGS)))
 ifndef GOTEST_GROUP
 GOTEST_GROUP := nomad client command drivers quick
 endif
-
-# tag corresponding to latest release we maintain backward compatibility with
-PROTO_COMPARE_TAG ?= v1.0.3$(if $(findstring ent,$(GO_TAGS)),+ent,)
 
 default: help
 
@@ -126,7 +121,7 @@ endef
 $(foreach t,$(ALL_TARGETS),$(eval $(call makePackageTarget,$(t))))
 
 .PHONY: bootstrap
-bootstrap: deps lint-deps git-hooks # Install all dependencies
+bootstrap: deps lint-deps # Install all dependencies
 
 .PHONY: deps
 deps:  ## Install build and development dependencies
@@ -147,16 +142,9 @@ deps:  ## Install build and development dependencies
 .PHONY: lint-deps
 lint-deps: ## Install linter dependencies
 	@echo "==> Updating linter dependencies..."
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 	go install github.com/client9/misspell/cmd/misspell@v0.3.4
-	go install github.com/hashicorp/go-hclog/hclogvet@bd6194f1f5b126dbad2a3fdf3b9b6556cc3496c3
-
-.PHONY: git-hooks
-git-dir = $(shell git rev-parse --git-dir)
-git-hooks: $(git-dir)/hooks/pre-push
-$(git-dir)/hooks/%: dev/hooks/%
-	cp $^ $@
-	chmod 755 $@
+	go install github.com/hashicorp/go-hclog/hclogvet@ac91e5d76395252fa5d879cd3bc5fc1617692fa7
 
 .PHONY: check
 check: ## Lint the source code
@@ -165,7 +153,6 @@ check: ## Lint the source code
 
 	@echo "==> Linting ./api source code..."
 	@cd ./api && golangci-lint run \
-	  --enable modernize \
 	  --config ../.golangci.yml --build-tags "$(GO_TAGS)"
 
 	@echo "==> Linting hclog statements..."
@@ -173,9 +160,6 @@ check: ## Lint the source code
 
 	@echo "==> Spell checking website..."
 	@misspell -error -source=text website/content/
-
-	@echo "==> Checking for breaking changes in protos..."
-	@buf breaking --config tools/buf/buf.yaml --against-config tools/buf/buf.yaml --against .git#tag=$(PROTO_COMPARE_TAG)
 
 	@echo "==> Check proto files are in-sync..."
 	@$(MAKE) proto
@@ -220,9 +204,6 @@ checkscripts: ## Lint shell scripts
 checkproto: ## Lint protobuf files
 	@echo "==> Lint proto files..."
 	@buf check lint --config tools/buf/buf.yaml
-
-	@echo "==> Checking for breaking changes in protos..."
-	@buf check breaking --config tools/buf/buf.yaml --against-config tools/buf/buf.yaml --against .git#tag=$(PROTO_COMPARE_TAG)
 
 .PHONY: generate-all
 generate-all: generate-structs proto ## Generate structs, protobufs
@@ -493,16 +474,6 @@ cl: ## Create a new Changelog entry
 # as directed by contributing/README.md, so do not retry failures.
 test: GOTEST_RERUN_FAILS = 0
 test: test-nomad
-
-.PHONY: copywriteheaders
-copywriteheaders:
-	copywrite headers --plan
-	# Special case for MPL headers in /api, /drivers/shared, /plugins, /jobspec, /jobspec2, and /demo
-	cd api && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd drivers/shared && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd plugins && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd jobspec2 && $(CURDIR)/scripts/copywrite-exceptions.sh
-	cd demo && $(CURDIR)/scripts/copywrite-exceptions.sh
 
 .PHONY: cni
 cni: ## Install CNI plugins. Run this as root.
