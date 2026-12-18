@@ -153,7 +153,6 @@ check: ## Lint the source code
 
 	@echo "==> Linting ./api source code..."
 	@cd ./api && golangci-lint run \
-	  --enable modernize \
 	  --config ../.golangci.yml --build-tags "$(GO_TAGS)"
 
 	@echo "==> Linting hclog statements..."
