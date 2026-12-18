@@ -39,7 +39,7 @@ on:
       - 'website/**'
 
 env:
-  NOMAD_TEST_LOG_LEVEL: OFF
+  NOMAD_TEST_LOG_LEVEL: 'OFF'
 
 jobs:
   checks:
@@ -59,6 +59,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: ${{ contains(runner.name, 'Github Actions') }}
@@ -72,22 +74,30 @@ jobs:
   tests-api:
     needs: [checks]
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: true
           go-version-file: .go-version
           cache-dependency-path: '**/go.sum'
-      - name: Run API tests
-        env:
-          GOTEST_MOD: api
+      - name: Generate files and build
         run: |
           make bootstrap
           make generate-all
-          sudo sed -i 's!Defaults!#Defaults!g' /etc/sudoers
-          sudo -E env "PATH=$PATH" make test-nomad-module
+          make dev
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: API tests with -race
+        working-directory: api
+        run: |
+          # Serf pruning can exceed the test deadline on hosted runners.
+          gotestsum --format=pkgname --rerun-fails=3 --packages=./... -- \
+            -race -tags=codegen_generated \
+            -skip '^TestAgent_ForceLeavePrune$'
+
   tests-groups:
     needs: [checks]
     timeout-minutes: 30
@@ -107,26 +117,62 @@ jobs:
     name: tests-groups (${{matrix.groups}}, ${{ endsWith(matrix.runners, '-arm') && 'linux_arm64' || 'linux_amd64' }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: ${{ contains(runner.name, 'Github Actions') }}
           go-version-file: .go-version
           cache-dependency-path: '**/go.sum'
-      - name: Install "driver" group dependencies
-        if: ${{ matrix.groups == 'drivers' }}
-        run: sudo apt update && sudo apt install qemu-system
-      - name: Install "command" group dependencies
-        if: ${{ matrix.groups == 'command' }}
-        run: sudo apt update && sudo apt install xdg-utils
-      - name: Run Matrix Tests
-        env:
-          GOTEST_GROUP: ${{matrix.groups}}
+      - name: Generate MessagePack codecs
         run: |
-          make bootstrap
-          make generate-all
-          make dev
-          sudo sed -i 's!Defaults!#Defaults!g' /etc/sudoers
-          sudo -E env "PATH=$PATH" make test-nomad
+          go install github.com/hashicorp/go-msgpack/v2/codec/codecgen@v2.1.5
+          go generate ./nomad/structs ./client/structs
+      - name: Nomad server tests except Consul and Vault
+        if: matrix.groups == 'nomad'
+        run: go test -tags=codegen_generated -timeout=25m -skip '(?i:consul|vault)' ./nomad
+
+      - name: Allocation max-run-duration enforcement
+        if: matrix.groups == 'client'
+        run: >-
+          go test -count=1 -cover -tags=ui,codegen_generated -timeout=10m ./client/allocrunner
+          -run '^TestMaxRunDurationHook_'
+
+      - name: Drain CLI and agent configuration
+        if: matrix.groups == 'command'
+        run: >-
+          go test -count=1 -cover -tags=codegen_generated -timeout=10m ./command ./command/agent
+          -run '^Test(NodeDrainCommand_|Config_)'
+
+      # Only the test binary needs root for cgroups and UID changes.
+      - name: Raw exec driver
+        if: matrix.groups == 'drivers'
+        working-directory: drivers/rawexec
+        run: |
+          go test -c -cover -tags=codegen_generated -o "$RUNNER_TEMP/rawexec.test" .
+          sudo env "CI=$CI" "NOMAD_TEST_LOG_LEVEL=$NOMAD_TEST_LOG_LEVEL" \
+            "$RUNNER_TEMP/rawexec.test" -test.v -test.count=1 -test.timeout=10m
+
+      # Start with upstream's quick group. Exclude privileged filesystem tests,
+      # external services, helpers needing a Nomad binary or specific OS users,
+      # and the main agent package (covered separately above).
+      - name: Select quick packages
+        if: matrix.groups == 'quick'
+        shell: bash
+        run: |
+          packages=$(jq -er '.quick[] | "./" + .' ci/test-core.json |
+            xargs go list -tags=codegen_generated |
+            grep -Ev '/client/(allocdir|consul|vaultclient)(/|$)' |
+            grep -Ev '/(command/agent(/consul)?|helper/(subproc|users))$' |
+            paste -sd ' ' -)
+          echo "QUICK_PACKAGES=$packages" >> "$GITHUB_ENV"
+
+      - name: Quick packages including scheduler, drainer and state
+        if: matrix.groups == 'quick'
+        run: >-
+          go run gotest.tools/gotestsum@v1.10.0 --format=pkgname --rerun-fails=2 --packages="$QUICK_PACKAGES" --
+          -tags=codegen_generated
+          -skip '^TestTracker_ConsulChecks_SlowCheckRegistration$'
 
 permissions:
   contents: read

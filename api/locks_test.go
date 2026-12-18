@@ -9,8 +9,10 @@ import (
 	"maps"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/shoenig/test"
 	"github.com/shoenig/test/must"
 )
 
@@ -138,13 +140,19 @@ func (ms *mockService) getServiceState() mockService {
 }
 
 func TestAcquireLock_MultipleInstances(t *testing.T) {
+	// Advance the lease timers only when all controllers are blocked, so the
+	// exact acquisition and renewal counts don't depend on host scheduling.
+	synctest.Test(t, testAcquireLockMultipleInstances)
+}
+
+func testAcquireLockMultipleInstances(t *testing.T) {
 	l := mockLock{
 		acquireCalls: map[string]int{},
 	}
 
 	s := mockService{}
 
-	testCtx := context.Background()
+	testCtx := t.Context()
 
 	// Set up independent contexts to test the switch when one controller stops
 	hac1Ctx, hac1Cancel := context.WithCancel(testCtx)
@@ -178,12 +186,12 @@ func TestAcquireLock_MultipleInstances(t *testing.T) {
 
 	go func() {
 		err := hac1.Start(hac1Ctx, s.Run(hac1.Name, testCtx))
-		must.NoError(t, err)
+		test.NoError(t, err)
 	}()
 
 	go func() {
 		err := hac2.Start(testCtx, s.Run(hac2.Name, testCtx))
-		must.NoError(t, err)
+		test.NoError(t, err)
 	}()
 
 	time.Sleep(4 * time.Millisecond)
@@ -229,7 +237,7 @@ func TestAcquireLock_MultipleInstances(t *testing.T) {
 	/*
 		After 5 ms more (15 ms total):
 		* hac2 should have tried to acquire the lock still just once:
-				initialDelay(6) + waitTime(11) = 18.
+				initialDelay(6) + waitTime(11) = 17.
 		* hac1 should have renewed the lease 2 times and still hold the lock:
 				initialDelay(0) + renewals(2) * renewalPeriod(7) = 14.
 	*/
@@ -280,7 +288,7 @@ func TestAcquireLock_MultipleInstances(t *testing.T) {
 
 	go func() {
 		err := hac3.Start(testCtx, s.Run(hac3.Name, testCtx))
-		must.NoError(t, err)
+		test.NoError(t, err)
 	}()
 
 	time.Sleep(15 * time.Millisecond)
@@ -291,7 +299,7 @@ func TestAcquireLock_MultipleInstances(t *testing.T) {
 			once after waitTime(11).
 		* hac2 should have tried to acquire the lock 4 times:
 				initialDelay(6) + calls(3) * waitTime(11) = 39.
-		* hac1 should have renewed the lease 4 times and still hold the lock:
+		* hac1 should have renewed the lease 6 times and still hold the lock:
 				initialDelay(0) + renewals(6) * renewalPeriod(7) = 42.
 	*/
 
