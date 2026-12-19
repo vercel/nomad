@@ -168,6 +168,10 @@ type BinPackIterator struct {
 	memoryOversubscription bool
 	scoreFit               func(*structs.Node, *structs.ComparableResources) float64
 
+	// jobMeta is the meta of the job, where a CPU request can be stated for
+	// every task.
+	jobMeta map[string]string
+
 	// inPlaceAlloc is the allocation that an in-place update replaces, or
 	// nil for a new placement.
 	inPlaceAlloc *structs.Allocation
@@ -192,6 +196,7 @@ func NewBinPackIterator(ctx Context, source RankIterator, evict bool, priority i
 func (iter *BinPackIterator) SetJob(job *structs.Job) {
 	iter.priority = job.Priority
 	iter.jobId = job.NamespacedID()
+	iter.jobMeta = job.Meta
 }
 
 func (iter *BinPackIterator) SetTaskGroup(taskGroup *structs.TaskGroup) {

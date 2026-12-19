@@ -33,6 +33,7 @@ func TestTaskCPUShares(t *testing.T) {
 		{name: "another one", request: "1600", scale: "4.4", exp: 7040},
 		{name: "six digits after the point", request: "1000000", scale: "1.000001", exp: 1000001},
 		{name: "leading and trailing zeros", request: "0100", scale: "04.50", exp: 450},
+		{name: "many leading zeros", request: "00000000000100", scale: "0000004.5", exp: 450},
 		{name: "largest scale", request: "10", scale: "1024.000000", exp: 10240},
 		{name: "scale of one", request: "1600", scale: "1", exp: 1600},
 		{name: "may exceed resources.cpu", request: "12800", scale: "4.5", exp: 57600},
@@ -57,6 +58,8 @@ func TestTaskCPUShares(t *testing.T) {
 		{name: "scale too large", request: "1600", scale: "1025", exp: cpu},
 		{name: "scale just above the largest", request: "1600", scale: "1024.000001", exp: cpu},
 		{name: "scale just below one", request: "1600", scale: "0.999999", exp: cpu},
+		{name: "scale of zero with a fraction", request: "1600", scale: "0.5", exp: cpu},
+		{name: "request of only zeros", request: "000", scale: "4", exp: cpu},
 		{name: "scale with seven digits after the point", request: "1600", scale: "4.0000001", exp: cpu},
 		{name: "scale with a sign", request: "1600", scale: "+4", exp: cpu},
 		{name: "scale with an exponent", request: "1600", scale: "4e0", exp: cpu},
@@ -81,7 +84,37 @@ func TestTaskCPUShares(t *testing.T) {
 				node.Meta = map[string]string{nodeMetaCPURequestScale: tc.scale}
 			}
 
-			must.Eq(t, tc.exp, taskCPUShares(task, node))
+			request, hasRequest := taskCPURequest(nil, &structs.TaskGroup{}, task)
+			must.Eq(t, tc.exp, taskCPUShares(task, request, hasRequest, node))
+		})
+	}
+}
+
+// TestTaskCPURequest asserts that the request is read from the combined meta
+// of the task: the task first, then its group, then the job.
+func TestTaskCPURequest(t *testing.T) {
+	ci.Parallel(t)
+
+	meta := func(v string) map[string]string { return map[string]string{taskMetaCPURequest: v} }
+	cases := []struct {
+		name            string
+		job, group, tsk map[string]string
+		exp             int64
+		ok              bool
+	}{
+		{name: "nowhere"},
+		{name: "on the task", tsk: meta("300"), exp: 300, ok: true},
+		{name: "on the group", group: meta("400"), exp: 400, ok: true},
+		{name: "on the job", job: meta("500"), exp: 500, ok: true},
+		{name: "the task wins", job: meta("500"), group: meta("400"), tsk: meta("300"), exp: 300, ok: true},
+		{name: "the group wins over the job", job: meta("500"), group: meta("400"), exp: 400, ok: true},
+		{name: "an invalid value on the task hides the group", group: meta("400"), tsk: meta("many")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, ok := taskCPURequest(tc.job, &structs.TaskGroup{Meta: tc.group}, &structs.Task{Meta: tc.tsk})
+			must.Eq(t, tc.ok, ok)
+			must.Eq(t, tc.exp, request)
 		})
 	}
 }
