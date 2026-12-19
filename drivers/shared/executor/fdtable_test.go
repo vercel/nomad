@@ -22,6 +22,8 @@ func TestFDTableSlots(t *testing.T) {
 	must.NoError(t, err)
 	must.Eq(t, 256, slots)
 
-	_, err = fdTableSlots([]string{FDTableSlotsEnv + "=lots"})
-	must.Error(t, err)
+	for _, s := range []string{"-1", "lots", "65537", "256 "} {
+		_, err = fdTableSlots([]string{FDTableSlotsEnv + "=" + s})
+		must.Error(t, err, must.Sprintf("%q", s))
+	}
 }
