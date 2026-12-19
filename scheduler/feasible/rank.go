@@ -382,7 +382,7 @@ NEXTNODE:
 			// Allocate the resources
 			taskResources := &structs.AllocatedTaskResources{
 				Cpu: structs.AllocatedCpuResources{
-					CpuShares: int64(task.Resources.CPU),
+					CpuShares: taskCPUShares(task, option.Node),
 				},
 				Memory: structs.AllocatedMemoryResources{
 					MemoryMB: safemath.Add(int64(task.Resources.MemoryMB),
