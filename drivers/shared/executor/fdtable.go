@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/nomad/helper/fdtable"
+	"github.com/hashicorp/nomad/drivers/shared/fdtable"
 )
 
 // FDTableSlotsEnv is the task environment variable that asks for a file

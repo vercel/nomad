@@ -8,7 +8,7 @@ import (
 	"time"
 
 	hclog "github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/nomad/helper/fdtable"
+	"github.com/hashicorp/nomad/drivers/shared/fdtable"
 )
 
 // FDTableSlotsEnv is the agent environment variable that sets the file
