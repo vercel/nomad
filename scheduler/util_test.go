@@ -929,16 +929,19 @@ func TestInplaceUpdate_Success(t *testing.T) {
 
 // TestInplaceUpdate_KeepsCPURequestShares asserts that an in-place update of
 // a task with a CPU request keeps the CPU that the allocation reserved when
-// it was placed, and does not compute it again from the scale of the node.
+// it was placed. It neither stores a value computed again from the scale of
+// the node, nor fails because that value would not fit.
 func TestInplaceUpdate_KeepsCPURequestShares(t *testing.T) {
 	ci.Parallel(t)
 
 	state, ctx := feasible.MockContext(t)
 	eval := mock.Eval()
 	job := mock.Job()
-	job.TaskGroups[0].Tasks[0].Meta = map[string]string{"scheduler.cpu_request": "300"}
+	job.TaskGroups[0].Tasks[0].Meta = map[string]string{"scheduler.cpu_request": "2000000"}
 
-	// The node now publishes a scale with which the task would reserve 1200.
+	// The node now publishes a scale with which the task would reserve
+	// 8,000,000, which is more than the node has. The update must still
+	// happen in place.
 	node := mock.Node()
 	node.Meta["scheduler.cpu_request_scale"] = "4"
 	must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 900, node))

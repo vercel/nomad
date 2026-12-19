@@ -167,6 +167,10 @@ type BinPackIterator struct {
 	taskGroup              *structs.TaskGroup
 	memoryOversubscription bool
 	scoreFit               func(*structs.Node, *structs.ComparableResources) float64
+
+	// inPlaceAlloc is the allocation that an in-place update replaces, or
+	// nil for a new placement.
+	inPlaceAlloc *structs.Allocation
 }
 
 // NewBinPackIterator returns a BinPackIterator which tries to fit tasks
@@ -382,7 +386,7 @@ NEXTNODE:
 			// Allocate the resources
 			taskResources := &structs.AllocatedTaskResources{
 				Cpu: structs.AllocatedCpuResources{
-					CpuShares: taskCPUShares(task, option.Node),
+					CpuShares: iter.taskCPUShares(task, option.Node),
 				},
 				Memory: structs.AllocatedMemoryResources{
 					MemoryMB: safemath.Add(int64(task.Resources.MemoryMB),

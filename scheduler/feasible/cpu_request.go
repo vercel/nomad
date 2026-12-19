@@ -60,10 +60,24 @@ func taskCPUShares(task *structs.Task, node *structs.Node) int64 {
 	return (request*num + den - 1) / den
 }
 
-// TaskHasCPURequest reports whether a task states a CPU request.
-func TaskHasCPURequest(task *structs.Task) bool {
-	_, ok := parseCPURequest(task.Meta[taskMetaCPURequest])
-	return ok
+// taskCPUShares returns the CPU that a task reserves on a node, for a new
+// placement and for an in-place update.
+//
+// An in-place update of a task with a CPU request keeps the CPU that the
+// allocation reserved when it was placed. That value came from the scale of
+// the node at that time and from the server that placed it. The client does
+// not resize a running task, and the plan applier does not check the fit of
+// an in-place update again, so the update must neither change the value nor
+// fail because a value computed again would not fit.
+func (iter *BinPackIterator) taskCPUShares(task *structs.Task, node *structs.Node) int64 {
+	if alloc := iter.inPlaceAlloc; alloc != nil && alloc.AllocatedResources != nil {
+		if _, ok := parseCPURequest(task.Meta[taskMetaCPURequest]); ok {
+			if tr, ok := alloc.AllocatedResources.Tasks[task.Name]; ok {
+				return tr.Cpu.CpuShares
+			}
+		}
+	}
+	return taskCPUShares(task, node)
 }
 
 // parseCPURequest accepts plain decimal digits from 1 to 2^31-1.

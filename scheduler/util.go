@@ -638,7 +638,7 @@ func inplaceUpdate(ctx feasible.Context, eval *structs.Evaluation, job *structs.
 
 		// Attempt to match the task group
 		option := stack.Select(update.TaskGroup,
-			&feasible.SelectOptions{AllocName: update.Alloc.Name})
+			&feasible.SelectOptions{AllocName: update.Alloc.Name, InPlaceAllocation: update.Alloc})
 
 		// Pop the allocation
 		ctx.Plan().PopUpdate(update.Alloc)
@@ -667,8 +667,6 @@ func inplaceUpdate(ctx feasible.Context, eval *structs.Evaluation, job *structs.
 			// Add the networks and devices back
 			resources.Networks = networks
 			resources.Devices = devices
-
-			keepCPURequestShares(update.TaskGroup, task, resources, update.Alloc)
 		}
 
 		// Create a shallow copy
@@ -887,7 +885,7 @@ func genericAllocUpdateFn(ctx feasible.Context, stack feasible.Stack, evalID str
 		ctx.Plan().AppendStoppedAlloc(existing, sstructs.StatusAllocInPlace, "", "")
 
 		// Attempt to match the task group
-		option := stack.Select(newTG, &feasible.SelectOptions{AllocName: existing.Name})
+		option := stack.Select(newTG, &feasible.SelectOptions{AllocName: existing.Name, InPlaceAllocation: existing})
 
 		// Pop the allocation
 		ctx.Plan().PopUpdate(existing)
@@ -919,8 +917,6 @@ func genericAllocUpdateFn(ctx feasible.Context, stack feasible.Stack, evalID str
 			resources.Networks = networks
 			resources.Devices = devices
 			resources.Cpu.ReservedCores = cores
-
-			keepCPURequestShares(newTG, task, resources, existing)
 		}
 
 		// Create a shallow copy
@@ -983,19 +979,4 @@ func mergeNodeFiltered(acc, curr *structs.AllocMetric) *structs.AllocMetric {
 	}
 	acc.AllocationTime += curr.AllocationTime
 	return acc
-}
-
-// keepCPURequestShares makes an in-place update keep the CPU that a task with
-// a CPU request reserved when it was placed. That value came from the scale
-// of the node at that time, and from the server that placed it. The update
-// must not change it: the client does not resize a running task, and the plan
-// applier does not check the fit of an in-place update again.
-func keepCPURequestShares(tg *structs.TaskGroup, taskName string, resources *structs.AllocatedTaskResources, existing *structs.Allocation) {
-	task := tg.LookupTask(taskName)
-	if task == nil || !feasible.TaskHasCPURequest(task) || existing.AllocatedResources == nil {
-		return
-	}
-	if tr, ok := existing.AllocatedResources.Tasks[taskName]; ok {
-		resources.Cpu.CpuShares = tr.Cpu.CpuShares
-	}
 }

@@ -41,6 +41,10 @@ type SelectOptions struct {
 	AllocName               string
 	AllocationHostVolumeIDs []string
 	ExistingAllocation      *structs.Allocation
+
+	// InPlaceAllocation is the allocation that an in-place update replaces.
+	// A task with a CPU request keeps the CPU that this allocation reserved.
+	InPlaceAllocation *structs.Allocation
 }
 
 // GenericStack is the Stack used for the Generic scheduler. It is
@@ -176,8 +180,10 @@ func (s *GenericStack) Select(tg *structs.TaskGroup, options *SelectOptions) *Ra
 	s.distinctPropertyConstraint.SetTaskGroup(tg)
 	s.wrappedChecks.SetTaskGroup(tg.Name)
 	s.binPack.SetTaskGroup(tg)
+	s.binPack.inPlaceAlloc = nil
 	if options != nil {
 		s.binPack.evict = options.Preempt
+		s.binPack.inPlaceAlloc = options.InPlaceAllocation
 	}
 	s.jobAntiAff.SetTaskGroup(tg)
 	if options != nil {
@@ -387,6 +393,7 @@ func (s *SystemStack) Select(tg *structs.TaskGroup, options *SelectOptions) *Ran
 	s.wrappedChecks.SetTaskGroup(tg.Name)
 	s.distinctPropertyConstraint.SetTaskGroup(tg)
 	s.binPack.SetTaskGroup(tg)
+	s.binPack.inPlaceAlloc = options.InPlaceAllocation
 	s.drain.SetTaskGroup(tg, options.ExistingAllocation, start)
 
 	if contextual, ok := s.quota.(ContextualIterator); ok {
