@@ -927,6 +927,103 @@ func TestInplaceUpdate_Success(t *testing.T) {
 	}
 }
 
+// cpuRequestInPlaceFixture returns a job whose task states a CPU request, a
+// node whose scale would now make that task reserve 8,000,000 (more than the
+// node has), and an allocation of the job on the node that reserved 2048 when
+// it was placed.
+func cpuRequestInPlaceFixture(t *testing.T, store *state.StateStore) (*structs.Job, *structs.Node, *structs.Allocation) {
+	t.Helper()
+
+	job := mock.Job()
+	job.TaskGroups[0].Tasks[0].Meta = map[string]string{"scheduler.cpu_request": "2000000"}
+
+	node := mock.Node()
+	node.Meta["scheduler.cpu_request_scale"] = "4"
+	must.NoError(t, store.UpsertNode(structs.MsgTypeTestSetup, 900, node))
+
+	alloc := &structs.Allocation{
+		Namespace: structs.DefaultNamespace,
+		ID:        uuid.Generate(),
+		EvalID:    uuid.Generate(),
+		NodeID:    node.ID,
+		JobID:     job.ID,
+		Job:       job,
+		TaskGroup: job.TaskGroups[0].Name,
+		AllocatedResources: &structs.AllocatedResources{
+			Tasks: map[string]*structs.AllocatedTaskResources{
+				"web": {
+					Cpu:    structs.AllocatedCpuResources{CpuShares: 2048},
+					Memory: structs.AllocatedMemoryResources{MemoryMB: 256},
+				},
+			},
+		},
+		DesiredStatus: structs.AllocDesiredStatusRun,
+	}
+	alloc.TaskResources = map[string]*structs.Resources{"web": alloc.Resources}
+	must.NoError(t, store.UpsertJobSummary(999, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, store.UpsertAllocs(structs.MsgTypeTestSetup, 1001, []*structs.Allocation{alloc}))
+	return job, node, alloc
+}
+
+// TestInplaceUpdate_KeepsCPURequestShares asserts that an in-place update of
+// a task with a CPU request keeps the CPU that the allocation reserved when
+// it was placed. It neither stores a value computed again from the scale of
+// the node, nor fails because that value would not fit. A placement on the
+// same stack afterwards computes the value from the scale again.
+func TestInplaceUpdate_KeepsCPURequestShares(t *testing.T) {
+	ci.Parallel(t)
+
+	stacks := map[string]func(feasible.Context) feasible.Stack{
+		"generic stack": func(ctx feasible.Context) feasible.Stack { return feasible.NewGenericStack(false, ctx) },
+		"system stack":  func(ctx feasible.Context) feasible.Stack { return feasible.NewSystemStack(false, ctx) },
+	}
+	for name, newStack := range stacks {
+		t.Run(name, func(t *testing.T) {
+			state, ctx := feasible.MockContext(t)
+			eval := mock.Eval()
+			job, node, alloc := cpuRequestInPlaceFixture(t, state)
+
+			updates := []reconciler.AllocTuple{{Alloc: alloc, TaskGroup: job.TaskGroups[0]}}
+			stack := newStack(ctx)
+			stack.SetJob(job)
+
+			unplaced, inplace := inplaceUpdate(ctx, eval, job, stack, updates, "")
+			must.Len(t, 0, unplaced)
+			must.Len(t, 1, inplace)
+
+			planned := ctx.Plan().NodeAllocation[node.ID]
+			must.Len(t, 1, planned)
+			must.Eq(t, 2048, planned[0].AllocatedResources.Tasks["web"].Cpu.CpuShares)
+
+			// A new placement does not inherit the stored value: 8,000,000
+			// does not fit on the node.
+			must.Nil(t, stack.Select(job.TaskGroups[0], &feasible.SelectOptions{}))
+		})
+	}
+}
+
+// TestGenericAllocUpdateFn_KeepsCPURequestShares asserts the same for the
+// update function of the service and batch schedulers.
+func TestGenericAllocUpdateFn_KeepsCPURequestShares(t *testing.T) {
+	ci.Parallel(t)
+
+	state, ctx := feasible.MockContext(t)
+	job, _, alloc := cpuRequestInPlaceFixture(t, state)
+
+	// A new version of the job that changes nothing a task depends on.
+	newJob := job.Copy()
+	newJob.JobModifyIndex = job.JobModifyIndex + 1
+
+	stack := feasible.NewGenericStack(false, ctx)
+	stack.SetJob(newJob)
+
+	ignore, destructive, updated := genericAllocUpdateFn(ctx, stack, uuid.Generate())(alloc, newJob, newJob.TaskGroups[0])
+	must.False(t, ignore)
+	must.False(t, destructive)
+	must.NotNil(t, updated)
+	must.Eq(t, 2048, updated.AllocatedResources.Tasks["web"].Cpu.CpuShares)
+}
+
 func TestInplaceUpdate_WildcardDatacenters(t *testing.T) {
 	ci.Parallel(t)
 
