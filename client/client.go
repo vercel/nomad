@@ -140,9 +140,6 @@ type ClientStatsReporter interface {
 type Client struct {
 	start time.Time
 
-	// fdTableReservation is held until the process exits.
-	fdTableReservation *os.File
-
 	// stateDB is used to efficiently store client state.
 	stateDB state.StateDB
 
@@ -381,13 +378,6 @@ func NewClient(cfg *config.Config, consulCatalog consul.CatalogAPI, consulProxie
 	// Create the logger
 	logger := cfg.Logger.ResetNamedIntercept("client")
 
-	// Executors fork from this process, so a reservation held here gives
-	// each of them a descriptor table of that size from birth.
-	fdTableReservation, err := reserveFDTableSlots(logger)
-	if err != nil {
-		logger.Warn("failed to reserve fd table slots", "error", err)
-	}
-
 	// Create the client
 	c := &Client{
 		config:               cfg,
@@ -400,7 +390,6 @@ func NewClient(cfg *config.Config, consulCatalog consul.CatalogAPI, consulProxie
 		streamingRpcs:        structs.NewStreamingRpcRegistry(),
 		logger:               logger,
 		rpcLogger:            logger.Named("rpc"),
-		fdTableReservation:   fdTableReservation,
 		allocs:               make(map[string]interfaces.AllocRunner),
 		pendingUpdates:       newPendingClientUpdates(),
 		shutdownCh:           make(chan struct{}),
