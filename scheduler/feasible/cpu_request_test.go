@@ -29,6 +29,11 @@ func TestTaskCPUShares(t *testing.T) {
 		{name: "request times scale", request: "1600", scale: "4", exp: 6400},
 		{name: "fractional scale", request: "1600", scale: "4.5", exp: 7200},
 		{name: "rounds up", request: "1001", scale: "4.5", exp: 4505},
+		{name: "a decimal that is not a binary fraction", request: "100", scale: "1.1", exp: 110},
+		{name: "another one", request: "1600", scale: "4.4", exp: 7040},
+		{name: "six digits after the point", request: "1000000", scale: "1.000001", exp: 1000001},
+		{name: "leading and trailing zeros", request: "0100", scale: "04.50", exp: 450},
+		{name: "largest scale", request: "10", scale: "1024.000000", exp: 10240},
 		{name: "scale of one", request: "1600", scale: "1", exp: 1600},
 		{name: "may exceed resources.cpu", request: "12800", scale: "4.5", exp: 57600},
 		{name: "largest values", request: "2147483647", scale: "1024", exp: 2147483647 * 1024},
@@ -38,6 +43,10 @@ func TestTaskCPUShares(t *testing.T) {
 		{name: "request of zero", request: "0", scale: "4", exp: cpu},
 		{name: "negative request", request: "-1600", scale: "4", exp: cpu},
 		{name: "request too large", request: "2147483648", scale: "4", exp: cpu},
+		{name: "request with a sign", request: "+1600", scale: "4", exp: cpu},
+		{name: "request with an exponent", request: "16e2", scale: "4", exp: cpu},
+		{name: "request with a space", request: " 1600", scale: "4", exp: cpu},
+		{name: "request with a separator", request: "1_600", scale: "4", exp: cpu},
 
 		{name: "scale is not a number", request: "1600", scale: "four", exp: cpu},
 		{name: "scale below one", request: "1600", scale: "0.5", exp: cpu},
@@ -46,6 +55,16 @@ func TestTaskCPUShares(t *testing.T) {
 		{name: "scale is NaN", request: "1600", scale: "NaN", exp: cpu},
 		{name: "scale is infinite", request: "1600", scale: "+Inf", exp: cpu},
 		{name: "scale too large", request: "1600", scale: "1025", exp: cpu},
+		{name: "scale just above the largest", request: "1600", scale: "1024.000001", exp: cpu},
+		{name: "scale just below one", request: "1600", scale: "0.999999", exp: cpu},
+		{name: "scale with seven digits after the point", request: "1600", scale: "4.0000001", exp: cpu},
+		{name: "scale with a sign", request: "1600", scale: "+4", exp: cpu},
+		{name: "scale with an exponent", request: "1600", scale: "4e0", exp: cpu},
+		{name: "scale in hexadecimal", request: "1600", scale: "0x1p2", exp: cpu},
+		{name: "scale with a separator", request: "1600", scale: "4_5", exp: cpu},
+		{name: "scale with a space", request: "1600", scale: "4 ", exp: cpu},
+		{name: "scale without a whole part", request: "1600", scale: ".5", exp: cpu},
+		{name: "scale without a fraction after the point", request: "1600", scale: "4.", exp: cpu},
 	}
 
 	for _, tc := range cases {
@@ -55,11 +74,11 @@ func TestTaskCPUShares(t *testing.T) {
 				Resources: &structs.Resources{CPU: cpu},
 			}
 			if tc.request != "" {
-				task.Meta = map[string]string{TaskMetaCPURequest: tc.request}
+				task.Meta = map[string]string{taskMetaCPURequest: tc.request}
 			}
 			node := &structs.Node{}
 			if tc.scale != "" {
-				node.Meta = map[string]string{NodeMetaCPURequestScale: tc.scale}
+				node.Meta = map[string]string{nodeMetaCPURequestScale: tc.scale}
 			}
 
 			must.Eq(t, tc.exp, taskCPUShares(task, node))
@@ -84,7 +103,7 @@ func TestBinPackIterator_CPURequest(t *testing.T) {
 			ReservedResources: &structs.NodeReservedResources{},
 		}
 		if scale != "" {
-			n.Meta = map[string]string{NodeMetaCPURequestScale: scale}
+			n.Meta = map[string]string{nodeMetaCPURequestScale: scale}
 		}
 		return &RankedNode{Node: n}
 	}
@@ -96,7 +115,7 @@ func TestBinPackIterator_CPURequest(t *testing.T) {
 			Resources: &structs.Resources{CPU: cpu, MemoryMB: 256},
 		}
 		if request != "" {
-			task.Meta = map[string]string{TaskMetaCPURequest: request}
+			task.Meta = map[string]string{taskMetaCPURequest: request}
 		}
 		binp := NewBinPackIterator(ctx, NewStaticRankIterator(ctx, nodes), false, 0)
 		binp.SetTaskGroup(&structs.TaskGroup{
@@ -142,6 +161,28 @@ func TestBinPackIterator_CPURequest(t *testing.T) {
 		must.Len(t, 1, out)
 		must.Eq(t, nodes[0], out[0])
 		must.Eq(t, 2000, out[0].TaskResources["web"].Cpu.CpuShares)
+	})
+
+	t.Run("a task that reserves cores is not affected", func(t *testing.T) {
+		_, ctx := MockContext(t)
+		task := &structs.Task{
+			Name:      "web",
+			Resources: &structs.Resources{Cores: 1, MemoryMB: 256},
+			Meta:      map[string]string{taskMetaCPURequest: "300"},
+		}
+		nodes := []*RankedNode{node(4000, "4")}
+		binp := NewBinPackIterator(ctx, NewStaticRankIterator(ctx, nodes), false, 0)
+		binp.SetTaskGroup(&structs.TaskGroup{
+			EphemeralDisk: &structs.EphemeralDisk{},
+			Tasks:         []*structs.Task{task},
+		})
+		binp.SetSchedulerConfiguration(testSchedulerConfig)
+
+		out := collectRanked(binp)
+		must.Len(t, 1, out)
+		must.Len(t, 1, out[0].TaskResources["web"].Cpu.ReservedCores)
+		// The CPU of the reserved core, not 300 times 4.
+		must.NotEq(t, 1200, out[0].TaskResources["web"].Cpu.CpuShares)
 	})
 
 	t.Run("a higher request does not fit where resources.cpu does", func(t *testing.T) {

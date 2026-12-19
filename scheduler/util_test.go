@@ -927,6 +927,58 @@ func TestInplaceUpdate_Success(t *testing.T) {
 	}
 }
 
+// TestInplaceUpdate_KeepsCPURequestShares asserts that an in-place update of
+// a task with a CPU request keeps the CPU that the allocation reserved when
+// it was placed, and does not compute it again from the scale of the node.
+func TestInplaceUpdate_KeepsCPURequestShares(t *testing.T) {
+	ci.Parallel(t)
+
+	state, ctx := feasible.MockContext(t)
+	eval := mock.Eval()
+	job := mock.Job()
+	job.TaskGroups[0].Tasks[0].Meta = map[string]string{"scheduler.cpu_request": "300"}
+
+	// The node now publishes a scale with which the task would reserve 1200.
+	node := mock.Node()
+	node.Meta["scheduler.cpu_request_scale"] = "4"
+	must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 900, node))
+
+	// The allocation was placed with a reservation of 2048.
+	alloc := &structs.Allocation{
+		Namespace: structs.DefaultNamespace,
+		ID:        uuid.Generate(),
+		EvalID:    eval.ID,
+		NodeID:    node.ID,
+		JobID:     job.ID,
+		Job:       job,
+		TaskGroup: job.TaskGroups[0].Name,
+		AllocatedResources: &structs.AllocatedResources{
+			Tasks: map[string]*structs.AllocatedTaskResources{
+				"web": {
+					Cpu:    structs.AllocatedCpuResources{CpuShares: 2048},
+					Memory: structs.AllocatedMemoryResources{MemoryMB: 256},
+				},
+			},
+		},
+		DesiredStatus: structs.AllocDesiredStatusRun,
+	}
+	alloc.TaskResources = map[string]*structs.Resources{"web": alloc.Resources}
+	must.NoError(t, state.UpsertJobSummary(999, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1001, []*structs.Allocation{alloc}))
+
+	updates := []reconciler.AllocTuple{{Alloc: alloc, TaskGroup: job.TaskGroups[0]}}
+	stack := feasible.NewGenericStack(false, ctx)
+	stack.SetJob(job)
+
+	unplaced, inplace := inplaceUpdate(ctx, eval, job, stack, updates, "")
+	must.Len(t, 0, unplaced)
+	must.Len(t, 1, inplace)
+
+	planned := ctx.Plan().NodeAllocation[node.ID]
+	must.Len(t, 1, planned)
+	must.Eq(t, 2048, planned[0].AllocatedResources.Tasks["web"].Cpu.CpuShares)
+}
+
 func TestInplaceUpdate_WildcardDatacenters(t *testing.T) {
 	ci.Parallel(t)
 
