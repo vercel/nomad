@@ -1,5 +1,5 @@
 // Copyright IBM Corp. 2015, 2026
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: BUSL-1.1
 
 // Package fdtable sizes the file descriptor table of forked processes.
 //
