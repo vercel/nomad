@@ -424,6 +424,11 @@ func (e *UniversalExecutor) Launch(command *ExecCommand) (*ProcessState, error) 
 	e.childCmd.Args = append([]string{e.childCmd.Path}, command.Args...)
 	e.childCmd.Env = e.command.Env
 
+	// The task inherits a descriptor table as large as the highest
+	// descriptor open here at the fork.
+	releaseFDTableSlots := e.reserveFDTableSlots(command.Env)
+	defer releaseFDTableSlots()
+
 	// Start the process
 	if err = withNetworkIsolation(e.childCmd.Start, command.NetworkIsolation); err != nil {
 		return nil, fmt.Errorf("failed to start command path=%q --- args=%q: %v", path, e.childCmd.Args, err)
