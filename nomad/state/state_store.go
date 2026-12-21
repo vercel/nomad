@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/go-set/v3"
 	"github.com/hashicorp/nomad/helper"
+	"github.com/hashicorp/nomad/helper/pointer"
 	"github.com/hashicorp/nomad/lib/lang"
 	"github.com/hashicorp/nomad/nomad/stream"
 	"github.com/hashicorp/nomad/nomad/structs"
@@ -4332,6 +4333,9 @@ func (s *StateStore) upsertAllocsImpl(index uint64, allocs []*structs.Allocation
 			// Keep the clients task states
 			alloc.TaskStates = exist.TaskStates
 
+			// The scheduler's copy may be stale; keep the stored reservation.
+			alloc.Reservation = exist.Reservation
+
 			// If the scheduler is marking this allocation as lost or unknown we do not
 			// want to reuse the status of the existing allocation.
 			if alloc.ClientStatus != structs.AllocClientStatusLost &&
@@ -4479,6 +4483,66 @@ func (s *StateStore) UpdateAllocDesiredTransitionTxn(
 	}
 
 	return nil
+}
+
+// UpdateAllocReservation sets the CPU and memory the scheduler counts for an
+// allocation. It returns the new reservation and whether capacity was
+// released. A request that changes nothing skips the index check and the write.
+func (s *StateStore) UpdateAllocReservation(msgType structs.MessageType, index uint64,
+	req *structs.AllocUpdateReservationRequest) (*structs.AllocReservation, bool, error) {
+
+	txn := s.db.WriteTxnMsgT(msgType, index)
+	defer txn.Abort()
+
+	existing, err := txn.First("allocs", "id", req.AllocID)
+	if err != nil {
+		return nil, false, fmt.Errorf("alloc lookup failed: %v", err)
+	}
+	if existing == nil {
+		return nil, false, structs.NewErrUnknownAllocation(req.AllocID)
+	}
+	exist := existing.(*structs.Allocation)
+
+	if exist.Reservation.Matches(req.CpuShares, req.MemoryMB) {
+		current := exist.Reservation.Copy()
+		if current == nil {
+			current = &structs.AllocReservation{}
+		}
+		return current, false, nil
+	}
+
+	if current := exist.ReservationIndex(); req.CheckIndex != current {
+		return nil, false, fmt.Errorf("%s: check index %d does not match current index %d",
+			structs.ErrAllocReservationConflictPrefix, req.CheckIndex, current)
+	}
+	if err := exist.ValidateReservation(req.CpuShares, req.MemoryMB); err != nil {
+		return nil, false, err
+	}
+
+	copyAlloc := exist.CopySkipJob()
+	copyAlloc.Reservation = &structs.AllocReservation{
+		CpuShares:   pointer.Copy(req.CpuShares),
+		MemoryMB:    pointer.Copy(req.MemoryMB),
+		ModifyIndex: index,
+	}
+	copyAlloc.ModifyIndex = index
+	copyAlloc.AllocModifyIndex = index
+
+	if err := txn.Insert("allocs", copyAlloc); err != nil {
+		return nil, false, fmt.Errorf("alloc insert failed: %v", err)
+	}
+	if err := txn.Insert("index", &IndexEntry{"allocs", index}); err != nil {
+		return nil, false, fmt.Errorf("index update failed: %v", err)
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, false, err
+	}
+
+	before, after := exist.ComparableReservation(), copyAlloc.ComparableReservation()
+	released := after.Flattened.Cpu.CpuShares < before.Flattened.Cpu.CpuShares ||
+		after.Flattened.Memory.MemoryMB < before.Flattened.Memory.MemoryMB
+
+	return copyAlloc.Reservation.Copy(), released, nil
 }
 
 // AllocByID is used to lookup an allocation by its ID

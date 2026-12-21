@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -339,6 +340,52 @@ func (a *Alloc) Stop(args *structs.AllocStopRequest, reply *structs.AllocStopRes
 	// Setup the response
 	reply.Index = index
 	reply.EvalID = eval.ID
+	return nil
+}
+
+// UpdateReservation changes the CPU and memory the scheduler counts for a
+// running allocation, without changing its runtime resources.
+func (a *Alloc) UpdateReservation(args *structs.AllocUpdateReservationRequest, reply *structs.AllocUpdateReservationResponse) error {
+	authErr := a.srv.Authenticate(a.ctx, args)
+	if done, err := a.srv.forward("Alloc.UpdateReservation", args, args, reply); done {
+		return err
+	}
+	a.srv.MeasureRPCRate("alloc", structs.RateMetricWrite, args)
+	if authErr != nil {
+		return structs.ErrPermissionDenied
+	}
+
+	defer metrics.MeasureSince([]string{"nomad", "alloc", "update_reservation"}, time.Now())
+
+	alloc, err := getAlloc(a.srv.State(), args.AllocID)
+	if err != nil {
+		return err
+	}
+
+	// Check for namespace alloc-lifecycle permissions.
+	allowNsOp := acl.NamespaceValidator(acl.NamespaceCapabilityAllocLifecycle)
+	aclObj, err := a.srv.ResolveACL(args)
+	if err != nil {
+		return err
+	} else if !allowNsOp(aclObj, alloc.Namespace) {
+		return structs.ErrPermissionDenied
+	}
+
+	// Fail fast; the FSM repeats this check.
+	if err := alloc.ValidateReservation(args.CpuShares, args.MemoryMB); err != nil {
+		return structs.NewErrRPCCoded(http.StatusBadRequest, err.Error())
+	}
+
+	out, index, err := a.srv.raftApply(structs.AllocUpdateReservationRequestType, args)
+	if err != nil {
+		if strings.Contains(err.Error(), structs.ErrAllocReservationConflictPrefix) {
+			return structs.NewErrRPCCoded(http.StatusConflict, err.Error())
+		}
+		return err
+	}
+
+	reply.Reservation, _ = out.(*structs.AllocReservation)
+	reply.Index = index
 	return nil
 }
 

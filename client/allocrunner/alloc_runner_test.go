@@ -2454,6 +2454,57 @@ func TestAllocRunner_Reconnect(t *testing.T) {
 	}
 }
 
+// TestAllocRunner_Reconnect_Reservation asserts that a reconnect picks up a
+// reservation that changed while the client was disconnected.
+func TestAllocRunner_Reconnect_Reservation(t *testing.T) {
+	ci.Parallel(t)
+
+	alloc := mock.BatchAlloc()
+	alloc.AllocModifyIndex = 10
+	alloc.ModifyIndex = 10
+	task := alloc.Job.TaskGroups[0].Tasks[0]
+	task.Driver = "mock_driver"
+	task.Config["run_for"] = "30s"
+
+	conf, cleanup := testAllocRunnerConfig(t, alloc)
+	defer cleanup()
+
+	ar, err := NewAllocRunner(conf)
+	must.NoError(t, err)
+	defer destroy(ar)
+	go ar.Run()
+
+	full := ar.Alloc().ComparableReservation()
+	must.Positive(t, full.Flattened.Cpu.CpuShares)
+	must.Positive(t, full.Flattened.Memory.MemoryMB)
+
+	update := ar.Alloc().Copy()
+	update.ClientStatus = structs.AllocClientStatusUnknown
+	update.AllocModifyIndex = 20
+	update.ModifyIndex = 20
+	update.Reservation = &structs.AllocReservation{
+		CpuShares:   new(int64),
+		MemoryMB:    new(int64),
+		ModifyIndex: 20,
+	}
+	must.NoError(t, ar.Reconnect(update))
+
+	got := ar.Alloc()
+	must.True(t, update.Reservation.Equal(got.Reservation))
+	must.NotEq(t, fmt.Sprintf("%p", update.Reservation), fmt.Sprintf("%p", got.Reservation))
+	must.Zero(t, got.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Zero(t, got.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// A restore while disconnected clears the reservation.
+	update = update.Copy()
+	update.AllocModifyIndex = 30
+	update.ModifyIndex = 30
+	update.Reservation = nil
+	must.NoError(t, ar.Reconnect(update))
+	must.Nil(t, ar.Alloc().Reservation)
+	must.Eq(t, full.Flattened.Cpu.CpuShares, ar.Alloc().ComparableReservation().Flattened.Cpu.CpuShares)
+}
+
 // TestAllocRunner_Lifecycle_Shutdown_Order asserts that a service job with 3
 // lifecycle hooks (1 sidecar, 1 ephemeral, 1 poststop) starts all 4 tasks, and shuts down
 // the sidecar after main, but before poststop.

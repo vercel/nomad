@@ -996,6 +996,9 @@ func (ar *allocRunner) setIndexes(update *structs.Allocation) {
 	ar.alloc.AllocModifyIndex = update.AllocModifyIndex
 	ar.alloc.ModifyIndex = update.ModifyIndex
 	ar.alloc.ModifyTime = update.ModifyTime
+
+	// The reservation may have changed while the client was disconnected.
+	ar.alloc.Reservation = update.Reservation.Copy()
 }
 
 // AllocState returns a copy of allocation state including a snapshot of task

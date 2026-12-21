@@ -136,6 +136,9 @@ const (
 	HostVolumeDeleteRequestType               MessageType = 76
 	TaskGroupHostVolumeClaimDeleteRequestType MessageType = 77
 
+	// Vercel fork types start at 120.
+	AllocUpdateReservationRequestType MessageType = 120
+
 	// NOTE: MessageTypes are shared between CE and ENT. If you need to add a
 	// new type, check that ENT is not already using that value.
 	//
@@ -1136,6 +1139,31 @@ type AllocUpdateDesiredTransitionRequest struct {
 
 	WriteRequest
 }
+
+// AllocUpdateReservationRequest replaces an allocation's Reservation.
+type AllocUpdateReservationRequest struct {
+	AllocID string
+
+	// Nil restores the full allocated amount.
+	CpuShares *int64
+	MemoryMB  *int64
+
+	// CheckIndex must equal the current Reservation.ModifyIndex, unless the
+	// request changes nothing.
+	CheckIndex uint64
+
+	WriteRequest
+}
+
+type AllocUpdateReservationResponse struct {
+	// Reservation is the allocation's reservation after the request.
+	Reservation *AllocReservation
+
+	WriteMeta
+}
+
+// ErrAllocReservationConflictPrefix starts the error for a stale CheckIndex.
+const ErrAllocReservationConflictPrefix = "allocation reservation index conflict"
 
 // AllocStopRequest is used to stop and reschedule a running Allocation.
 type AllocStopRequest struct {

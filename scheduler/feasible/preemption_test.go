@@ -1367,3 +1367,88 @@ func TestPreemption_Normal(t *testing.T) {
 		})
 	}
 }
+
+// TestPreemption_ReleasedReservation asserts that an allocation with its CPU
+// and memory released is only preempted for a resource it still holds.
+func TestPreemption_ReleasedReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	lowPrioJob := mock.Job()
+	lowPrioJob.Priority = 30
+	lowPrioJob2 := mock.Job()
+	lowPrioJob2.Priority = 40
+
+	ask := func(cpu, memoryMB, diskMB int64) *structs.AllocatedResources {
+		return &structs.AllocatedResources{
+			Tasks: map[string]*structs.AllocatedTaskResources{
+				"web": {
+					Cpu:    structs.AllocatedCpuResources{CpuShares: cpu},
+					Memory: structs.AllocatedMemoryResources{MemoryMB: memoryMB},
+				},
+			},
+			Shared: structs.AllocatedSharedResources{DiskMB: diskMB},
+		}
+	}
+
+	cases := []struct {
+		name string
+		// The CPU, memory and disk allocated to each allocation.
+		paused, running *structs.AllocatedResources
+		ask             *structs.AllocatedResources
+		preemptPaused   bool
+	}{
+		{
+			// The node has 4000 MHz. Only the running allocation frees CPU.
+			name:          "cpu shortage",
+			paused:        ask(1000, 1024, 1024),
+			running:       ask(3000, 600, 1024),
+			ask:           ask(3500, 512, 1024),
+			preemptPaused: false,
+		},
+		{
+			// The node has 10 GiB of disk. Only the paused allocation frees enough.
+			name:          "disk shortage",
+			paused:        ask(1000, 1024, 8*1024),
+			running:       ask(3000, 600, 1024),
+			ask:           ask(500, 256, 4*1024),
+			preemptPaused: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := mock.Node()
+			node.ReservedResources = nil
+			node.NodeResources.Disk.DiskMB = 10 * 1024
+
+			paused := tests.CreateAlloc(uuid.Generate(), lowPrioJob, &structs.Resources{})
+			paused.AllocatedResources = tc.paused
+			paused.Reservation = &structs.AllocReservation{
+				CpuShares:   new(int64),
+				MemoryMB:    new(int64),
+				ModifyIndex: 10,
+			}
+			running := tests.CreateAlloc(uuid.Generate(), lowPrioJob2, &structs.Resources{})
+			running.AllocatedResources = tc.running
+
+			_, ctx := MockContext(t)
+			preemptor := NewPreemptor(100, ctx, &structs.NamespacedID{
+				ID:        "high-priority",
+				Namespace: structs.DefaultNamespace,
+			})
+			preemptor.SetNode(node)
+			preemptor.SetPreemptions(nil)
+			preemptor.SetCandidates([]*structs.Allocation{paused, running})
+
+			var got []string
+			for _, alloc := range preemptor.PreemptForTaskGroup(tc.ask) {
+				got = append(got, alloc.ID)
+			}
+			if tc.preemptPaused {
+				must.Eq(t, []string{paused.ID}, got)
+			} else {
+				must.Eq(t, []string{running.ID}, got)
+			}
+		})
+	}
+}

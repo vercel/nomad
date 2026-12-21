@@ -10404,3 +10404,150 @@ func nextIndex(s *StateStore) uint64 {
 	index++
 	return index
 }
+
+func TestStateStore_UpdateAllocReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	i := func(v int64) *int64 { return &v }
+	update := func(index uint64, cpu, mem *int64, check uint64) (*structs.AllocReservation, bool, error) {
+		return state.UpdateAllocReservation(structs.MsgTypeTestSetup, index,
+			&structs.AllocUpdateReservationRequest{
+				AllocID: alloc.ID, CpuShares: cpu, MemoryMB: mem, CheckIndex: check,
+			})
+	}
+	get := func() *structs.Allocation {
+		out, err := state.AllocByID(nil, alloc.ID)
+		must.NoError(t, err)
+		return out
+	}
+
+	// Restoring an alloc that was never reduced changes nothing.
+	res, released, err := update(1001, nil, nil, 0)
+	must.NoError(t, err)
+	must.False(t, released)
+	must.Eq(t, &structs.AllocReservation{}, res)
+	must.Nil(t, get().Reservation)
+	must.Eq(t, 1000, get().ModifyIndex)
+
+	// Reduce.
+	res, released, err = update(1002, i(50), i(64), 0)
+	must.NoError(t, err)
+	must.True(t, released)
+	must.Eq(t, &structs.AllocReservation{CpuShares: i(50), MemoryMB: i(64), ModifyIndex: 1002}, res)
+
+	out := get()
+	must.Eq(t, res, out.Reservation)
+	must.Eq(t, 1002, out.ModifyIndex)
+	must.Eq(t, 1002, out.AllocModifyIndex)
+	must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+	must.Eq(t, alloc.NodeID, out.NodeID)
+	must.NotNil(t, out.Job)
+	must.Eq(t, 50, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 64, out.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	index, err := state.Index("allocs")
+	must.NoError(t, err)
+	must.Eq(t, 1002, index)
+
+	// A retry of the applied request succeeds without a write, whatever
+	// index it carries.
+	res, released, err = update(1003, i(50), i(64), 0)
+	must.NoError(t, err)
+	must.False(t, released)
+	must.Eq(t, 1002, res.ModifyIndex)
+	must.Eq(t, 1002, get().ModifyIndex)
+
+	// A different request with a stale index is rejected.
+	_, _, err = update(1004, i(10), i(10), 0)
+	must.ErrorContains(t, err, structs.ErrAllocReservationConflictPrefix)
+	must.Eq(t, 1002, get().Reservation.ModifyIndex)
+
+	// Reducing one resource further while raising the other still releases.
+	res, released, err = update(1005, nil, i(32), 1002)
+	must.NoError(t, err)
+	must.True(t, released)
+	must.Eq(t, &structs.AllocReservation{MemoryMB: i(32), ModifyIndex: 1005}, res)
+
+	// Restore.
+	res, released, err = update(1006, nil, nil, 1005)
+	must.NoError(t, err)
+	must.False(t, released)
+	must.Eq(t, &structs.AllocReservation{ModifyIndex: 1006}, res)
+	must.Eq(t, 500, get().ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 256, get().ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// A delayed copy of the first reduction cannot undo the restoration.
+	_, _, err = update(1007, i(50), i(64), 0)
+	must.ErrorContains(t, err, structs.ErrAllocReservationConflictPrefix)
+	must.Eq(t, &structs.AllocReservation{ModifyIndex: 1006}, get().Reservation)
+
+	// A full discount is a real value, distinct from "restored".
+	res, released, err = update(1012, i(0), i(0), 1006)
+	must.NoError(t, err)
+	must.True(t, released)
+	must.Eq(t, &structs.AllocReservation{CpuShares: i(0), MemoryMB: i(0), ModifyIndex: 1012}, res)
+	must.Eq(t, 0, get().ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 0, get().ComparableReservation().Flattened.Memory.MemoryMB)
+	must.Eq(t, alloc.AllocatedResources, get().AllocatedResources)
+
+	// So restoring from it is a change, and needs the current index.
+	_, _, err = update(1013, nil, nil, 1006)
+	must.ErrorContains(t, err, structs.ErrAllocReservationConflictPrefix)
+
+	// Invalid values are rejected.
+	_, _, err = update(1014, i(501), nil, 1012)
+	must.ErrorContains(t, err, "exceeds")
+
+	// Unknown allocs are rejected.
+	_, _, err = state.UpdateAllocReservation(structs.MsgTypeTestSetup, 1015,
+		&structs.AllocUpdateReservationRequest{AllocID: uuid.Generate(), CpuShares: new(int64(1))})
+	must.True(t, structs.IsErrUnknownAllocation(err))
+
+	// Terminal allocs are rejected.
+	stopped := get().Copy()
+	stopped.DesiredStatus = structs.AllocDesiredStatusStop
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1016, []*structs.Allocation{stopped}))
+	_, _, err = update(1017, i(50), i(64), 1012)
+	must.ErrorContains(t, err, "terminal")
+}
+
+// TestStateStore_UpsertAllocs_KeepsReservation asserts that a plan computed
+// from an older snapshot cannot overwrite the reservation.
+func TestStateStore_UpsertAllocs_KeepsReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc()
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	// The scheduler takes its copy before the reservation changes.
+	stale, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	inplace := stale.Copy()
+
+	want, _, err := state.UpdateAllocReservation(structs.MsgTypeTestSetup, 1001,
+		&structs.AllocUpdateReservationRequest{AllocID: alloc.ID, CpuShares: new(int64(50)), MemoryMB: new(int64(64))})
+	must.NoError(t, err)
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1002, []*structs.Allocation{inplace}))
+	out, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+
+	// And a copy taken while reduced cannot undo a restoration.
+	inplace = out.Copy()
+	want, _, err = state.UpdateAllocReservation(structs.MsgTypeTestSetup, 1003,
+		&structs.AllocUpdateReservationRequest{AllocID: alloc.ID, CheckIndex: 1001})
+	must.NoError(t, err)
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1004, []*structs.Allocation{inplace}))
+	out, err = state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+}

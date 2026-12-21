@@ -198,6 +198,36 @@ func (a *Allocations) Stop(alloc *Allocation, q *QueryOptions) (*AllocStopRespon
 	return &resp, err
 }
 
+// UpdateReservation replaces the CPU and memory the scheduler counts for a
+// running allocation, without changing its runtime limits.
+//
+// Pass back the allocation's Reservation with the fields changed. A stale
+// ModifyIndex fails with a 409. After a timeout, read the allocation to see
+// whether the change applied.
+func (a *Allocations) UpdateReservation(allocID string, reservation *AllocReservation, q *WriteOptions) (*AllocReservation, *WriteMeta, error) {
+	if reservation == nil {
+		reservation = &AllocReservation{}
+	}
+	var resp struct {
+		Reservation *AllocReservation
+	}
+	wm, err := a.client.put("/v1/allocation/"+allocID+"/reservation", reservation, &resp, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp.Reservation, wm, nil
+}
+
+// AllocReservation overrides the CPU and memory the scheduler counts for an
+// allocation. A nil field counts the full amount originally allocated.
+type AllocReservation struct {
+	CpuShares *int64
+	MemoryMB  *int64
+
+	// ModifyIndex is the index of the last change to the reservation.
+	ModifyIndex uint64
+}
+
 // AllocStopResponse is the response to an `AllocStopRequest`
 type AllocStopResponse struct {
 	// EvalID is the id of the follow up evalution for the rescheduled alloc.
@@ -265,6 +295,7 @@ type Allocation struct {
 	Resources             *Resources
 	TaskResources         map[string]*Resources
 	AllocatedResources    *AllocatedResources
+	Reservation           *AllocReservation
 	Services              map[string]string
 	Metrics               *AllocationMetric
 	DesiredStatus         string
@@ -329,6 +360,7 @@ func (a *Allocation) Stub() *AllocationListStub {
 		NodeName:              a.NodeName,
 		JobID:                 a.JobID,
 		TaskGroup:             a.TaskGroup,
+		Reservation:           a.Reservation,
 		DesiredStatus:         a.DesiredStatus,
 		DesiredDescription:    a.DesiredDescription,
 		ClientStatus:          a.ClientStatus,
@@ -390,6 +422,7 @@ type AllocationListStub struct {
 	JobVersion            uint64
 	TaskGroup             string
 	AllocatedResources    *AllocatedResources `json:",omitempty"`
+	Reservation           *AllocReservation   `json:",omitempty"`
 	DesiredStatus         string
 	DesiredDescription    string
 	ClientStatus          string

@@ -1096,3 +1096,66 @@ func TestParentIDFromJobID(t *testing.T) {
 		test.Eq(t, tc.expect, ParentIDFromJobID(tc.jobID))
 	}
 }
+
+// TestAllocsFit_Reservation asserts that released capacity can be used by
+// other allocations, retained capacity cannot, and that a restored
+// reservation is counted in full even if the node is then over-reserved.
+func TestAllocsFit_Reservation(t *testing.T) {
+	ci.Parallel(t)
+
+	// 2000 MHz with 1000 withheld, and 2048 MB with 1024 reserved.
+	n := node2k()
+
+	paused := reservationTestAlloc(1000, 1024)
+	other := reservationTestAlloc(800, 800)
+
+	fit, dim, _, err := AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.False(t, fit)
+	must.Eq(t, "cpu", dim)
+
+	// Release only CPU: memory still does not fit.
+	paused.Reservation = &AllocReservation{CpuShares: new(int64(100))}
+	fit, dim, _, err = AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.False(t, fit)
+	must.Eq(t, "memory", dim)
+
+	// Release only memory: CPU still does not fit.
+	paused.Reservation = &AllocReservation{MemoryMB: new(int64(100))}
+	fit, dim, _, err = AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.False(t, fit)
+	must.Eq(t, "cpu", dim)
+
+	// Release both: the other alloc fits, and the retained part is counted.
+	paused.Reservation = &AllocReservation{CpuShares: new(int64(100)), MemoryMB: new(int64(100))}
+	fit, dim, used, err := AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.True(t, fit, must.Sprintf("failed for dimension %q", dim))
+	must.Eq(t, 900, used.Flattened.Cpu.CpuShares)
+	must.Eq(t, 900, used.Flattened.Memory.MemoryMB)
+
+	// The retained part is not available to anyone else.
+	tooBig := reservationTestAlloc(950, 100)
+	fit, dim, _, err = AllocsFit(n, []*Allocation{paused, tooBig}, nil, false)
+	must.NoError(t, err)
+	must.False(t, fit)
+	must.Eq(t, "cpu", dim)
+
+	// A full discount counts nothing for the paused alloc.
+	paused.Reservation = &AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(0))}
+	fit, dim, used, err = AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.True(t, fit, must.Sprintf("failed for dimension %q", dim))
+	must.Eq(t, 800, used.Flattened.Cpu.CpuShares)
+	must.Eq(t, 800, used.Flattened.Memory.MemoryMB)
+
+	// Restore: the node is over-reserved and nothing more fits.
+	paused.Reservation = &AllocReservation{ModifyIndex: 10}
+	fit, _, used, err = AllocsFit(n, []*Allocation{paused, other}, nil, false)
+	must.NoError(t, err)
+	must.False(t, fit)
+	must.Eq(t, 1800, used.Flattened.Cpu.CpuShares)
+	must.Eq(t, 1824, used.Flattened.Memory.MemoryMB)
+}

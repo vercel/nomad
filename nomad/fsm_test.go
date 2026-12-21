@@ -3875,3 +3875,74 @@ func TestFSM_ApplyJob_IdempotencyToken(t *testing.T) {
 	must.NoError(t, err)
 	must.Eq(t, 1, store.IterCount(iter))
 }
+
+func TestFSM_UpdateAllocReservation(t *testing.T) {
+	ci.Parallel(t)
+	fsm := testFSM(t)
+	fsm.blockedEvals.SetEnabled(true)
+	state := fsm.State()
+
+	node := mock.Node()
+	must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 1, node))
+
+	alloc := mock.Alloc()
+	alloc.NodeID = node.ID
+	must.NoError(t, state.UpsertJobSummary(8, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 9, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 10, []*structs.Allocation{alloc}))
+
+	block := func() {
+		eval := mock.Eval()
+		eval.ClassEligibility = map[string]bool{node.ComputedClass: true}
+		// Newer than any unblock below, so that Block does not treat an
+		// earlier unblock as missed.
+		eval.SnapshotIndex = 1000
+		<-fsm.blockedEvals.Block(eval)
+		must.Eq(t, 1, fsm.blockedEvals.Stats().TotalBlocked)
+	}
+	apply := func(index uint64, req structs.AllocUpdateReservationRequest) any {
+		req.AllocID = alloc.ID
+		buf, err := structs.Encode(structs.AllocUpdateReservationRequestType, req)
+		must.NoError(t, err)
+		log := makeLog(buf)
+		log.Index = index
+		return fsm.Apply(log)
+	}
+
+	// A reduction releases capacity, so blocked evals are unblocked.
+	block()
+	resp := apply(20, structs.AllocUpdateReservationRequest{CpuShares: new(int64(50)), MemoryMB: new(int64(64))})
+	want := &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64)), ModifyIndex: 20}
+	must.Eq(t, want, resp.(*structs.AllocReservation))
+	reservationEventually(t, func() error {
+		if n := fsm.blockedEvals.Stats().TotalBlocked; n != 0 {
+			return fmt.Errorf("%d evals still blocked", n)
+		}
+		return nil
+	})
+
+	// A restoration releases nothing, so they stay blocked.
+	block()
+	resp = apply(21, structs.AllocUpdateReservationRequest{CheckIndex: 20})
+	must.Eq(t, &structs.AllocReservation{ModifyIndex: 21}, resp.(*structs.AllocReservation))
+	time.Sleep(50 * time.Millisecond)
+	must.Eq(t, 1, fsm.blockedEvals.Stats().TotalBlocked)
+
+	// A stale request is returned as an error and changes nothing.
+	resp = apply(22, structs.AllocUpdateReservationRequest{CpuShares: new(int64(50)), MemoryMB: new(int64(64))})
+	err, ok := resp.(error)
+	must.True(t, ok)
+	must.ErrorContains(t, err, structs.ErrAllocReservationConflictPrefix)
+
+	// The reservation is part of the snapshot.
+	resp = apply(23, structs.AllocUpdateReservationRequest{CpuShares: new(int64(0)), MemoryMB: new(int64(32)), CheckIndex: 21})
+	want = &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(32)), ModifyIndex: 23}
+	must.Eq(t, want, resp.(*structs.AllocReservation))
+
+	fsm2 := testSnapshotRestore(t, fsm)
+	out, err := fsm2.State().AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+	must.Eq(t, 32, out.ComparableReservation().Flattened.Memory.MemoryMB)
+	must.Eq(t, 0, out.ComparableReservation().Flattened.Cpu.CpuShares)
+}

@@ -321,6 +321,8 @@ func (n *nomadFSM) Apply(log *raft.Log) any {
 		return n.applyBatchDeregisterJob(msgType, buf[1:], log.Index)
 	case structs.AllocUpdateDesiredTransitionRequestType:
 		return n.applyAllocUpdateDesiredTransition(msgType, buf[1:], log.Index)
+	case structs.AllocUpdateReservationRequestType:
+		return n.applyAllocUpdateReservation(msgType, buf[1:], log.Index)
 	case structs.NodeUpdateEligibilityRequestType:
 		return n.applyNodeEligibilityUpdate(msgType, buf[1:], log.Index)
 	case structs.BatchNodeUpdateDrainRequestType:
@@ -1114,6 +1116,43 @@ func (n *nomadFSM) applyAllocUpdateDesiredTransition(msgType structs.MessageType
 
 	n.handleUpsertedEvals(req.Evals)
 	return nil
+}
+
+// applyAllocUpdateReservation returns the resulting *structs.AllocReservation.
+func (n *nomadFSM) applyAllocUpdateReservation(msgType structs.MessageType, buf []byte, index uint64) any {
+	defer metrics.MeasureSince([]string{"nomad", "fsm", "alloc_update_reservation"}, time.Now())
+	var req structs.AllocUpdateReservationRequest
+	if err := structs.Decode(buf, &req); err != nil {
+		panic(fmt.Errorf("failed to decode request: %v", err))
+	}
+
+	reservation, released, err := n.state.UpdateAllocReservation(msgType, index, &req)
+	if err != nil {
+		// Conflicts and invalid requests are expected.
+		n.logger.Debug("UpdateAllocReservation failed", "alloc_id", req.AllocID, "error", err)
+		return err
+	}
+
+	// Released capacity may unblock evaluations.
+	if released {
+		alloc, err := n.state.AllocByID(nil, req.AllocID)
+		if err != nil || alloc == nil {
+			return reservation
+		}
+		node, err := n.state.NodeByID(nil, alloc.NodeID)
+		if err != nil || node == nil {
+			return reservation
+		}
+		quota, err := n.allocQuota(alloc.ID)
+		if err != nil {
+			n.logger.Error("looking up quota associated with alloc failed", "alloc_id", alloc.ID, "error", err)
+			return reservation
+		}
+		n.blockedEvals.UnblockClassAndQuota(node.ComputedClass, quota, index)
+		n.blockedEvals.UnblockNode(node.ID)
+	}
+
+	return reservation
 }
 
 // applyReconcileSummaries reconciles summaries for all the jobs

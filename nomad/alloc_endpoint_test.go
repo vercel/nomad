@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"errors"
+	"fmt"
 	msgpackrpc "github.com/hashicorp/net-rpc-msgpackrpc/v2"
 	"github.com/hashicorp/nomad/acl"
 	"github.com/hashicorp/nomad/ci"
@@ -16,8 +18,10 @@ import (
 	"github.com/hashicorp/nomad/nomad/structs"
 	"github.com/hashicorp/nomad/testutil"
 	"github.com/shoenig/test/must"
+	"github.com/shoenig/test/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"net/http"
 )
 
 func TestAllocEndpoint_List(t *testing.T) {
@@ -2016,4 +2020,412 @@ func TestAlloc_SignIdentities_Blocking(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("result not returned when expected")
 	}
+}
+
+func reservationEventually(t *testing.T, fn func() error) {
+	t.Helper()
+	must.Wait(t, wait.InitialSuccess(
+		wait.ErrorFunc(fn),
+		wait.Timeout(20*time.Second),
+		wait.Gap(50*time.Millisecond),
+	))
+}
+
+func TestAllocEndpoint_UpdateReservation_ACL(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, _, cleanupS1 := TestACLServer(t, func(c *Config) {
+		c.NumSchedulers = 0
+	})
+	defer cleanupS1()
+	codec := rpcClient(t, s1)
+	testutil.WaitForLeader(t, s1.RPC)
+
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	state := s1.fsm.State()
+	must.NoError(t, state.UpsertJobSummary(998, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	req := &structs.AllocUpdateReservationRequest{
+		AllocID:   alloc.ID,
+		CpuShares: new(int64(50)),
+		MemoryMB:  new(int64(64)),
+	}
+	req.Namespace = structs.DefaultNamespace
+	req.Region = alloc.Job.Region
+
+	// No token.
+	var resp structs.AllocUpdateReservationResponse
+	err := msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp)
+	must.True(t, structs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+
+	// A token without alloc-lifecycle.
+	invalidToken := mock.CreatePolicyAndToken(t, state, 1001, "invalid",
+		mock.NamespacePolicy(structs.DefaultNamespace, "", []string{acl.NamespaceCapabilityReadJob}))
+	req.AuthToken = invalidToken.SecretID
+	err = msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp)
+	must.True(t, structs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+
+	// A token with alloc-lifecycle.
+	validToken := mock.CreatePolicyAndToken(t, state, 1003, "valid",
+		mock.NamespacePolicy(structs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle}))
+	req.AuthToken = validToken.SecretID
+	must.NoError(t, msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp))
+	must.Positive(t, resp.Index)
+	must.Eq(t, &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64)), ModifyIndex: resp.Index}, resp.Reservation)
+
+	// Detail and list responses agree with the scheduler's view.
+	out, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, resp.Reservation, out.Reservation)
+	must.Eq(t, resp.Reservation, out.Stub(nil).Reservation)
+	must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+
+	// A retry reports the same result and does not write again.
+	var retry structs.AllocUpdateReservationResponse
+	must.NoError(t, msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &retry))
+	must.Eq(t, resp.Reservation, retry.Reservation)
+	out, err = state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, resp.Index, out.ModifyIndex)
+
+	// A stale index is a 409.
+	req.CpuShares = new(int64(10))
+	err = msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp)
+	code, msg, ok := structs.CodeFromRPCCodedErr(err)
+	must.True(t, ok, must.Sprintf("got: %v", err))
+	must.Eq(t, http.StatusConflict, code)
+	must.StrContains(t, msg, structs.ErrAllocReservationConflictPrefix)
+
+	// An invalid value is a 400.
+	req.CpuShares = new(int64(501))
+	err = msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp)
+	code, _, ok = structs.CodeFromRPCCodedErr(err)
+	must.True(t, ok, must.Sprintf("got: %v", err))
+	must.Eq(t, http.StatusBadRequest, code)
+
+	// An unknown alloc.
+	req.AllocID = uuid.Generate()
+	err = msgpackrpc.CallWithCodec(codec, "Alloc.UpdateReservation", req, &resp)
+	must.True(t, structs.IsErrUnknownAllocation(err), must.Sprintf("got: %v", err))
+}
+
+// reservationTestJob returns a service job with one allocation of the given
+// size.
+func reservationTestJob(cpu, memoryMB int) *structs.Job {
+	job := mock.Job()
+	job.TaskGroups[0].Count = 1
+	job.TaskGroups[0].Tasks[0].Resources.CPU = cpu
+	job.TaskGroups[0].Tasks[0].Resources.MemoryMB = memoryMB
+	return job
+}
+
+func reservationRegisterJob(t *testing.T, s *Server, job *structs.Job) {
+	t.Helper()
+	req := &structs.JobRegisterRequest{
+		Job: job,
+		WriteRequest: structs.WriteRequest{
+			Region:    "global",
+			Namespace: job.Namespace,
+		},
+	}
+	var resp structs.JobRegisterResponse
+	must.NoError(t, s.RPC("Job.Register", req, &resp))
+}
+
+// reservationRunningAlloc waits for the job's single allocation to be placed.
+func reservationRunningAlloc(t *testing.T, s *Server, job *structs.Job) *structs.Allocation {
+	t.Helper()
+	var alloc *structs.Allocation
+	reservationEventually(t, func() error {
+		allocs, err := s.State().AllocsByJob(nil, job.Namespace, job.ID, true)
+		if err != nil {
+			return err
+		}
+		for _, a := range allocs {
+			if !a.TerminalStatus() {
+				alloc = a
+				return nil
+			}
+		}
+		return errors.New("no allocation placed")
+	})
+	return alloc
+}
+
+// reservationBlocked waits for the scheduler to give up placing the job and
+// asserts that it has no allocation.
+func reservationBlocked(t *testing.T, s *Server, job *structs.Job) {
+	t.Helper()
+	reservationEventually(t, func() error {
+		evals, err := s.State().EvalsByJob(nil, job.Namespace, job.ID)
+		if err != nil {
+			return err
+		}
+		for _, eval := range evals {
+			if eval.Status == structs.EvalStatusBlocked {
+				return nil
+			}
+		}
+		return errors.New("no blocked eval")
+	})
+	allocs, err := s.State().AllocsByJob(nil, job.Namespace, job.ID, true)
+	must.NoError(t, err)
+	must.SliceEmpty(t, allocs)
+}
+
+func reservationUpdate(t *testing.T, s *Server, alloc *structs.Allocation, cpu, mem *int64, check uint64) *structs.AllocReservation {
+	t.Helper()
+	req := &structs.AllocUpdateReservationRequest{
+		AllocID:    alloc.ID,
+		CpuShares:  cpu,
+		MemoryMB:   mem,
+		CheckIndex: check,
+		WriteRequest: structs.WriteRequest{
+			Region:    "global",
+			Namespace: alloc.Namespace,
+		},
+	}
+	var resp structs.AllocUpdateReservationResponse
+	must.NoError(t, s.RPC("Alloc.UpdateReservation", req, &resp))
+	return resp.Reservation
+}
+
+// TestAllocEndpoint_UpdateReservation_Scheduling runs the real scheduler and
+// plan applier against changing reservations: released capacity is used by
+// another job, the original reservation is restored even though the node is
+// then over-reserved, and nothing new is placed until it fits again.
+func TestAllocEndpoint_UpdateReservation_Scheduling(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, cleanupS1 := TestServer(t, nil)
+	defer cleanupS1()
+	testutil.WaitForLeader(t, s1.RPC)
+
+	// 3900 MHz and 7936 MB are available on the node.
+	node := mock.Node()
+	must.NoError(t, s1.State().UpsertNode(structs.MsgTypeTestSetup, 100, node))
+
+	paused := reservationTestJob(3000, 6000)
+	reservationRegisterJob(t, s1, paused)
+	original := reservationRunningAlloc(t, s1, paused)
+
+	// The second job does not fit beside the first.
+	filler := reservationTestJob(2000, 4000)
+	reservationRegisterJob(t, s1, filler)
+	reservationBlocked(t, s1, filler)
+
+	// Releasing all of the CPU is not enough: memory is still retained.
+	res := reservationUpdate(t, s1, original, new(int64(0)), nil, 0)
+	time.Sleep(500 * time.Millisecond)
+	allocs, err := s1.State().AllocsByJob(nil, filler.Namespace, filler.ID, true)
+	must.NoError(t, err)
+	must.SliceEmpty(t, allocs)
+
+	// Releasing both unblocks the second job without a new evaluation.
+	res = reservationUpdate(t, s1, original, new(int64(0)), new(int64(100)), res.ModifyIndex)
+	fillerAlloc := reservationRunningAlloc(t, s1, filler)
+	must.Eq(t, node.ID, fillerAlloc.NodeID)
+
+	// Restore. The node now holds 5000 MHz against 3900 available.
+	res = reservationUpdate(t, s1, original, nil, nil, res.ModifyIndex)
+	must.Nil(t, res.CpuShares)
+	must.Nil(t, res.MemoryMB)
+
+	// The allocation is the same one throughout.
+	out, err := s1.State().AllocByID(nil, original.ID)
+	must.NoError(t, err)
+	must.Eq(t, original.NodeID, out.NodeID)
+	must.Eq(t, original.AllocatedResources, out.AllocatedResources)
+	must.Eq(t, structs.AllocDesiredStatusRun, out.DesiredStatus)
+	must.Eq(t, original.CreateIndex, out.CreateIndex)
+	must.Eq(t, 3000, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 6000, out.ComparableReservation().Flattened.Memory.MemoryMB)
+	allocs, err = s1.State().AllocsByJob(nil, paused.Namespace, paused.ID, true)
+	must.NoError(t, err)
+	must.Len(t, 1, allocs)
+
+	// Even a small job is refused while the node is over-reserved.
+	small := reservationTestJob(500, 500)
+	reservationRegisterJob(t, s1, small)
+	reservationBlocked(t, s1, small)
+
+	// Once the filler is gone the small job fits again.
+	dereg := &structs.JobDeregisterRequest{
+		JobID: filler.ID,
+		Purge: true,
+		WriteRequest: structs.WriteRequest{
+			Region:    "global",
+			Namespace: filler.Namespace,
+		},
+	}
+	var deregResp structs.JobDeregisterResponse
+	must.NoError(t, s1.RPC("Job.Deregister", dereg, &deregResp))
+	reservationEventually(t, func() error {
+		a, err := s1.State().AllocByID(nil, fillerAlloc.ID)
+		if err != nil {
+			return err
+		}
+		if a != nil && !a.TerminalStatus() {
+			return errors.New("filler alloc not stopped")
+		}
+		return nil
+	})
+
+	evalReq := &structs.JobEvaluateRequest{
+		JobID: small.ID,
+		WriteRequest: structs.WriteRequest{
+			Region:    "global",
+			Namespace: small.Namespace,
+		},
+	}
+	var evalResp structs.JobRegisterResponse
+	must.NoError(t, s1.RPC("Job.Evaluate", evalReq, &evalResp))
+	smallAlloc := reservationRunningAlloc(t, s1, small)
+	must.Eq(t, node.ID, smallAlloc.NodeID)
+}
+
+// TestAllocEndpoint_UpdateReservation_LeaderChange asserts that a reservation
+// survives a leader change and still drives placement on the new leader.
+func TestAllocEndpoint_UpdateReservation_LeaderChange(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, cleanupS1 := TestServer(t, func(c *Config) {
+		c.BootstrapExpect = 3
+	})
+	defer cleanupS1()
+	s2, cleanupS2 := TestServer(t, func(c *Config) {
+		c.BootstrapExpect = 3
+	})
+	defer cleanupS2()
+	s3, cleanupS3 := TestServer(t, func(c *Config) {
+		c.BootstrapExpect = 3
+	})
+	defer cleanupS3()
+	servers := []*Server{s1, s2, s3}
+	TestJoin(t, s1, s2, s3)
+	leader := waitForStableLeadership(t, servers)
+
+	node := mock.Node()
+	regReq := &structs.NodeRegisterRequest{
+		Node:         node,
+		WriteRequest: structs.WriteRequest{Region: "global"},
+	}
+	var regResp structs.NodeUpdateResponse
+	must.NoError(t, leader.RPC("Node.Register", regReq, &regResp))
+
+	paused := reservationTestJob(3000, 6000)
+	reservationRegisterJob(t, leader, paused)
+	original := reservationRunningAlloc(t, leader, paused)
+
+	want := reservationUpdate(t, leader, original, new(int64(100)), new(int64(100)), 0)
+
+	// Kill the leader and wait for a new one that has the reservation.
+	leader.Shutdown()
+	var remaining []*Server
+	for _, s := range servers {
+		if s != leader {
+			remaining = append(remaining, s)
+		}
+	}
+	leader = nil
+	reservationEventually(t, func() error {
+		for _, s := range remaining {
+			if s.IsLeader() {
+				leader = s
+				return nil
+			}
+		}
+		return errors.New("no leader")
+	})
+	for _, s := range remaining {
+		reservationEventually(t, func() error {
+			out, err := s.State().AllocByID(nil, original.ID)
+			if err != nil {
+				return err
+			}
+			if out == nil || !out.Reservation.Equal(want) {
+				return fmt.Errorf("reservation not replicated to %s", s.config.NodeName)
+			}
+			return nil
+		})
+	}
+
+	// The new leader places into the released capacity.
+	filler := reservationTestJob(2000, 4000)
+	reservationEventually(t, func() error {
+		req := &structs.JobRegisterRequest{
+			Job:          filler,
+			WriteRequest: structs.WriteRequest{Region: "global", Namespace: filler.Namespace},
+		}
+		var resp structs.JobRegisterResponse
+		return leader.RPC("Job.Register", req, &resp)
+	})
+	fillerAlloc := reservationRunningAlloc(t, leader, filler)
+	must.Eq(t, node.ID, fillerAlloc.NodeID)
+
+	// And a restoration on the new leader is checked against the index
+	// written by the old one.
+	res := reservationUpdate(t, leader, original, nil, nil, want.ModifyIndex)
+	must.Nil(t, res.CpuShares)
+	out, err := leader.State().AllocByID(nil, original.ID)
+	must.NoError(t, err)
+	must.Eq(t, original.NodeID, out.NodeID)
+	must.Eq(t, 3000, out.ComparableReservation().Flattened.Cpu.CpuShares)
+}
+
+// TestAllocEndpoint_UpdateReservation_Admission asserts that the values a
+// caller reduces from are the job's own requests: memory oversubscription
+// does not change what placement records or what the scheduler counts, and
+// the reservation is bounded by the request rather than by the memory limit.
+func TestAllocEndpoint_UpdateReservation_Admission(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, cleanupS1 := TestServer(t, nil)
+	defer cleanupS1()
+	testutil.WaitForLeader(t, s1.RPC)
+
+	must.NoError(t, s1.State().SchedulerSetConfig(90, &structs.SchedulerConfiguration{
+		MemoryOversubscriptionEnabled: true,
+	}))
+
+	// 3900 MHz and 7936 MB are available on the node.
+	node := mock.Node()
+	must.NoError(t, s1.State().UpsertNode(structs.MsgTypeTestSetup, 100, node))
+
+	// The limit is larger than the node; only the request is reserved.
+	job := reservationTestJob(3000, 6000)
+	job.TaskGroups[0].Tasks[0].Resources.MemoryMaxMB = 16000
+	job.TaskGroups[0].Tasks[0].Resources.SecretsMB = 10
+	reservationRegisterJob(t, s1, job)
+	alloc := reservationRunningAlloc(t, s1, job)
+
+	task := alloc.AllocatedResources.Tasks["web"]
+	must.Eq(t, 3000, task.Cpu.CpuShares)
+	must.Eq(t, 6010, task.Memory.MemoryMB) // request plus secrets
+	must.Eq(t, 16010, task.Memory.MemoryMaxMB)
+
+	full := alloc.ComparableReservation()
+	must.Eq(t, 3000, full.Flattened.Cpu.CpuShares)
+	must.Eq(t, 6010, full.Flattened.Memory.MemoryMB)
+
+	// The upper bound is the reserved amount, not the limit.
+	req := &structs.AllocUpdateReservationRequest{
+		AllocID:      alloc.ID,
+		MemoryMB:     new(int64(6011)),
+		WriteRequest: structs.WriteRequest{Region: "global", Namespace: alloc.Namespace},
+	}
+	var resp structs.AllocUpdateReservationResponse
+	code, _, ok := structs.CodeFromRPCCodedErr(s1.RPC("Alloc.UpdateReservation", req, &resp))
+	must.True(t, ok)
+	must.Eq(t, http.StatusBadRequest, code)
+
+	// A reduction leaves both the request and the limit as placed.
+	reservationUpdate(t, s1, alloc, new(int64(100)), new(int64(100)), 0)
+	out, err := s1.State().AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+	must.Eq(t, 100, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 100, out.ComparableReservation().Flattened.Memory.MemoryMB)
 }

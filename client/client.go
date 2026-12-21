@@ -3458,7 +3458,7 @@ func (c *Client) getAllocatedResources(selfNode *structs.Node) *structs.Comparab
 		}
 
 		// Add the resources
-		allocated.Add(alloc.AllocatedResources.Comparable())
+		allocated.Add(alloc.ComparableReservation())
 
 		// Add the used network
 		if alloc.AllocatedResources != nil {

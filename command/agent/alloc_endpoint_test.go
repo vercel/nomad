@@ -18,10 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"encoding/json"
 	"github.com/golang/snappy"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/go-msgpack/v2/codec"
 	"github.com/hashicorp/nomad/acl"
+	"github.com/hashicorp/nomad/api"
 	"github.com/hashicorp/nomad/ci"
 	"github.com/hashicorp/nomad/client/allocdir"
 	cstructs "github.com/hashicorp/nomad/client/structs"
@@ -1203,4 +1205,88 @@ func mockStreamingRpcHandler(t *testing.T, payloads [][]byte) func(io.ReadWriteC
 		}
 		test.NoError(t, conn.Close())
 	}
+}
+
+func TestHTTP_AllocUpdateReservation(t *testing.T) {
+	ci.Parallel(t)
+	httpTest(t, nil, func(s *TestAgent) {
+		state := s.Agent.server.State()
+		alloc := mock.Alloc() // 500 MHz, 256 MB
+		must.NoError(t, state.UpsertJobSummary(998, mock.JobSummary(alloc.JobID)))
+		must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+		must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+		put := func(id string, body *api.AllocReservation) (*api.AllocReservation, *httptest.ResponseRecorder, error) {
+			req, err := http.NewRequest(http.MethodPut, "/v1/allocation/"+id+"/reservation", encodeReq(body))
+			must.NoError(t, err)
+			respW := httptest.NewRecorder()
+			obj, err := s.Server.AllocSpecificRequest(respW, req)
+			if err != nil {
+				return nil, respW, err
+			}
+
+			// Decode through JSON into the api package's types, as an API
+			// consumer would.
+			buf, err := json.Marshal(obj)
+			must.NoError(t, err)
+			var out struct{ Reservation *api.AllocReservation }
+			must.NoError(t, json.Unmarshal(buf, &out))
+			return out.Reservation, respW, nil
+		}
+
+		// Reduce.
+		out, respW, err := put(alloc.ID, &api.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(64))})
+		must.NoError(t, err)
+		must.Eq(t, 0, *out.CpuShares)
+		must.Eq(t, 64, *out.MemoryMB)
+		headerIndex, _ := strconv.ParseUint(respW.Header().Get("X-Nomad-Index"), 10, 64)
+		must.Eq(t, out.ModifyIndex, headerIndex)
+
+		// The detail and list endpoints report it.
+		req, err := http.NewRequest(http.MethodGet, "/v1/allocation/"+alloc.ID, nil)
+		must.NoError(t, err)
+		obj, err := s.Server.AllocSpecificRequest(httptest.NewRecorder(), req)
+		must.NoError(t, err)
+		buf, err := json.Marshal(obj)
+		must.NoError(t, err)
+		var detail api.Allocation
+		must.NoError(t, json.Unmarshal(buf, &detail))
+		must.Eq(t, out, detail.Reservation)
+		must.Eq(t, 500, detail.AllocatedResources.Tasks["web"].Cpu.CpuShares)
+
+		req, err = http.NewRequest(http.MethodGet, "/v1/allocations", nil)
+		must.NoError(t, err)
+		obj, err = s.Server.AllocsRequest(httptest.NewRecorder(), req)
+		must.NoError(t, err)
+		buf, err = json.Marshal(obj)
+		must.NoError(t, err)
+		var list []*api.AllocationListStub
+		must.NoError(t, json.Unmarshal(buf, &list))
+		must.Len(t, 1, list)
+		must.Eq(t, out, list[0].Reservation)
+
+		// A stale index is a conflict.
+		_, _, err = put(alloc.ID, &api.AllocReservation{CpuShares: new(int64(10))})
+		code, _, ok := structs.CodeFromRPCCodedErr(err)
+		must.True(t, ok, must.Sprintf("got: %v", err))
+		must.Eq(t, http.StatusConflict, code)
+
+		// Restore by sending back the reservation that was read, edited.
+		detail.Reservation.CpuShares = nil
+		detail.Reservation.MemoryMB = nil
+		out, _, err = put(alloc.ID, detail.Reservation)
+		must.NoError(t, err)
+		must.Nil(t, out.CpuShares)
+		must.Nil(t, out.MemoryMB)
+
+		// Unknown allocations are a 404.
+		_, _, err = put(uuid.Generate(), &api.AllocReservation{CpuShares: new(int64(10))})
+		must.ErrorContains(t, err, allocNotFoundErr)
+
+		// Only writes are allowed.
+		req, err = http.NewRequest(http.MethodGet, "/v1/allocation/"+alloc.ID+"/reservation", nil)
+		must.NoError(t, err)
+		_, err = s.Server.AllocSpecificRequest(httptest.NewRecorder(), req)
+		must.ErrorContains(t, err, ErrInvalidMethod)
+	})
 }

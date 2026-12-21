@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"errors"
 	hclog "github.com/hashicorp/go-hclog"
 	memdb "github.com/hashicorp/go-memdb"
 	metrics "github.com/hashicorp/go-metrics/compat"
@@ -2464,4 +2465,131 @@ func TestClient_AllocPrerunErrorDuringRestore(t *testing.T) {
 	}
 	must.Eq(t, expectEvents, actual)
 	test.StrContains(t, ts.Events[3].DisplayMessage, allocrunner.ErrFailHookError.Error())
+}
+
+// TestClient_AllocReservationUpdate asserts that changing an allocation's
+// scheduling reservation reaches the client without restarting the task or
+// changing the resources the client enforces.
+func TestClient_AllocReservationUpdate(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, _, cleanupS1 := testServer(t, nil)
+	defer cleanupS1()
+	testutil.WaitForLeader(t, s1.RPC)
+
+	c1, cleanup := TestClient(t, func(c *config.Config) {
+		c.RPCHandler = s1
+	})
+	defer cleanup()
+	waitTilNodeReady(c1, t)
+
+	job := mock.Job()
+	job.TaskGroups[0].Count = 1
+	job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+	job.TaskGroups[0].Tasks[0].Config = map[string]any{"run_for": "10m"}
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	alloc.JobID = job.ID
+	alloc.Job = job
+	alloc.NodeID = c1.Node().ID
+
+	state := s1.State()
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 100, nil, job))
+	must.NoError(t, state.UpsertJobSummary(101, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 102, []*structs.Allocation{alloc}))
+
+	eventually := func(fn func() error) {
+		t.Helper()
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(fn),
+			wait.Timeout(20*time.Second),
+			wait.Gap(50*time.Millisecond),
+		))
+	}
+	runner := func() (interfaces.AllocRunner, error) {
+		c1.allocLock.RLock()
+		defer c1.allocLock.RUnlock()
+		ar, ok := c1.allocs[alloc.ID]
+		if !ok {
+			return nil, errors.New("no alloc runner")
+		}
+		return ar, nil
+	}
+
+	var started time.Time
+	eventually(func() error {
+		ar, err := runner()
+		if err != nil {
+			return err
+		}
+		as := ar.AllocState()
+		ts := as.TaskStates["web"]
+		if as.ClientStatus != structs.AllocClientStatusRunning || ts == nil || ts.StartedAt.IsZero() {
+			return fmt.Errorf("alloc not running: %s", as.ClientStatus)
+		}
+		started = ts.StartedAt
+		return nil
+	})
+	must.Eq(t, 500, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+
+	// The allocation was written straight to the state store at index 102,
+	// ahead of the Raft log, so write the reservation the same way.
+	index := uint64(200)
+	update := func(cpu, mem *int64, check uint64) *structs.AllocReservation {
+		t.Helper()
+		index++
+		res, _, err := state.UpdateAllocReservation(structs.MsgTypeTestSetup, index,
+			&structs.AllocUpdateReservationRequest{
+				AllocID:    alloc.ID,
+				CpuShares:  cpu,
+				MemoryMB:   mem,
+				CheckIndex: check,
+			})
+		must.NoError(t, err)
+		return res
+	}
+	// seen waits for the client to pull the reservation, then asserts the
+	// task was left alone.
+	seen := func(want *structs.AllocReservation) {
+		t.Helper()
+		eventually(func() error {
+			ar, err := runner()
+			if err != nil {
+				return err
+			}
+			if got := ar.Alloc().Reservation; !got.Equal(want) {
+				return fmt.Errorf("client has reservation %v, want %v", got, want)
+			}
+			return nil
+		})
+		ar, err := runner()
+		must.NoError(t, err)
+		must.Eq(t, alloc.AllocatedResources, ar.Alloc().AllocatedResources)
+
+		as := ar.AllocState()
+		must.Eq(t, structs.AllocClientStatusRunning, as.ClientStatus)
+		must.Eq(t, started, as.TaskStates["web"].StartedAt)
+		must.Eq(t, 0, as.TaskStates["web"].Restarts)
+		must.True(t, as.TaskStates["web"].FinishedAt.IsZero())
+	}
+
+	// Reduce, twice, then restore.
+	res := update(new(int64(50)), new(int64(64)), 0)
+	seen(res)
+	must.Eq(t, 50, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, 64, c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+
+	res = update(new(int64(0)), new(int64(32)), res.ModifyIndex)
+	seen(res)
+	must.Eq(t, 0, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+
+	res = update(nil, nil, res.ModifyIndex)
+	seen(res)
+	must.Eq(t, 500, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, 256, c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+
+	// The server still sees one running allocation on the same node.
+	out, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, c1.Node().ID, out.NodeID)
+	must.Eq(t, structs.AllocDesiredStatusRun, out.DesiredStatus)
 }

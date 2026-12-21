@@ -93,6 +93,8 @@ func (s *HTTPServer) AllocSpecificRequest(resp http.ResponseWriter, req *http.Re
 		return s.allocChecks(allocID, resp, req)
 	case "stop":
 		return s.allocStop(allocID, resp, req)
+	case "reservation":
+		return s.allocUpdateReservation(allocID, resp, req)
 	case "services":
 		return s.allocServiceRegistrations(resp, req, allocID)
 	}
@@ -176,6 +178,36 @@ func (s *HTTPServer) allocStop(allocID string, resp http.ResponseWriter, req *ht
 			rpcErr = CodedError(404, allocNotFoundErr)
 		}
 		return nil, rpcErr
+	}
+
+	setIndex(resp, out.Index)
+	return &out, nil
+}
+
+func (s *HTTPServer) allocUpdateReservation(allocID string, resp http.ResponseWriter, req *http.Request) (interface{}, error) {
+	if !(req.Method == http.MethodPost || req.Method == http.MethodPut) {
+		return nil, CodedError(405, ErrInvalidMethod)
+	}
+
+	// ModifyIndex in the body is the index the caller last read.
+	var body structs.AllocReservation
+	if err := decodeBody(req, &body); err != nil {
+		return nil, CodedError(400, err.Error())
+	}
+	args := structs.AllocUpdateReservationRequest{
+		AllocID:    allocID,
+		CpuShares:  body.CpuShares,
+		MemoryMB:   body.MemoryMB,
+		CheckIndex: body.ModifyIndex,
+	}
+	s.parseWriteRequest(req, &args.WriteRequest)
+
+	var out structs.AllocUpdateReservationResponse
+	if err := s.agent.RPC("Alloc.UpdateReservation", &args, &out); err != nil {
+		if structs.IsErrUnknownAllocation(err) {
+			err = CodedError(404, allocNotFoundErr)
+		}
+		return nil, err
 	}
 
 	setIndex(resp, out.Index)
