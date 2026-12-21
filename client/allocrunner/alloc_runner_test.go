@@ -3064,4 +3064,13 @@ func TestAllocRunner_SetReservation_PersistRestoreReconnect(t *testing.T) {
 	persisted, err = conf.StateDB.GetReservation(alloc.ID)
 	must.NoError(t, err)
 	must.Nil(t, persisted)
+
+	// A destroyed allocation rejects updates and does not write back to stateDB.
+	destroy(ar)
+	_, err = ar.SetReservation(new(int64(0)), new(int64(64)))
+	must.ErrorIs(t, err, structs.ErrInvalidAllocReservation)
+	must.ErrorContains(t, err, "terminal")
+	persisted, err = conf.StateDB.GetReservation(alloc.ID)
+	must.NoError(t, err)
+	must.Nil(t, persisted)
 }

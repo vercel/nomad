@@ -1003,11 +1003,21 @@ func (ar *allocRunner) NetworkStatus() *structs.AllocNetworkStatus {
 // allocation, persists it locally, and emits an allocation state update to
 // propagate the change to the servers.
 func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.AllocReservation, error) {
+	// Hold destroyedLock so a concurrent Destroy cannot delete the stateDB
+	// bucket and then have PutReservation resurrect it.
+	ar.destroyedLock.Lock()
+	if ar.destroyed || ar.destroyLaunched {
+		ar.destroyedLock.Unlock()
+		return nil, fmt.Errorf("%w: allocation %q is terminal", structs.ErrInvalidAllocReservation, ar.id)
+	}
+
 	alloc := ar.Alloc()
 	if err := alloc.ValidateReservation(cpuShares, memoryMB); err != nil {
+		ar.destroyedLock.Unlock()
 		return nil, err
 	}
-	if ar.IsDestroyed() || ar.AllocState().ClientTerminalStatus() {
+	if ar.AllocState().ClientTerminalStatus() {
+		ar.destroyedLock.Unlock()
 		return nil, fmt.Errorf("%w: allocation %q is terminal", structs.ErrInvalidAllocReservation, ar.id)
 	}
 
@@ -1023,14 +1033,17 @@ func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.Allo
 	if ar.state.Reservation.Equal(newRes) {
 		current := ar.state.Reservation.Copy()
 		ar.stateLock.Unlock()
+		ar.destroyedLock.Unlock()
 		return current, nil
 	}
 	if err := ar.stateDB.PutReservation(ar.id, newRes); err != nil {
 		ar.stateLock.Unlock()
+		ar.destroyedLock.Unlock()
 		return nil, err
 	}
 	ar.state.Reservation = newRes
 	ar.stateLock.Unlock()
+	ar.destroyedLock.Unlock()
 
 	states := make(map[string]*structs.TaskState, len(ar.tasks))
 	for name, tr := range ar.tasks {
