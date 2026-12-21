@@ -1600,3 +1600,66 @@ func TestPlanApply_applyPlan_StaleSnapshotMissingEval(t *testing.T) {
 	must.NotNil(t, canonicalEval)
 	must.Eq(t, future.Index(), canonicalEval.ModifyIndex)
 }
+
+// TestPlanApply_EvalNodePlan_StaleReservation asserts that an allocation
+// updated in place is counted with its stored reservation, not the one in the
+// scheduler's copy.
+func TestPlanApply_EvalNodePlan_StaleReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	released := &structs.AllocReservation{
+		CpuShares: new(int64),
+		MemoryMB:  new(int64),
+	}
+
+	cases := []struct {
+		name    string
+		stored  *structs.AllocReservation
+		planned *structs.AllocReservation
+		fit     bool
+	}{
+		{name: "restored after the snapshot", stored: nil, planned: released, fit: false},
+		{name: "released after the snapshot", stored: released, planned: nil, fit: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := testStateStore(t)
+			node := mock.Node()
+			node.ReservedResources = nil
+
+			// The existing allocation holds all of the node's CPU and memory.
+			alloc := mock.Alloc()
+			alloc.NodeID = node.ID
+			alloc.AllocatedResources = structs.NodeResourcesToAllocatedResources(node.NodeResources)
+			alloc.AllocatedResources.Shared.DiskMB = 0
+			alloc.Reservation = tc.stored.Copy()
+			must.NoError(t, state.UpsertJobSummary(999, mock.JobSummary(alloc.JobID)))
+			must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 1000, node))
+			must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 1001, nil, alloc.Job))
+			must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1002, []*structs.Allocation{alloc}))
+
+			// The plan updates a stale copy in place and adds a new allocation.
+			updated := alloc.Copy()
+			updated.Reservation = tc.planned.Copy()
+			placed := mock.Alloc()
+			placed.NodeID = node.ID
+
+			snap, err := state.Snapshot()
+			must.NoError(t, err)
+			plan := &structs.Plan{
+				Job: alloc.Job,
+				NodeAllocation: map[string][]*structs.Allocation{
+					node.ID: {updated, placed},
+				},
+			}
+
+			fit, reason, err := evaluateNodePlan(snap, plan, node.ID, time.Now)
+			must.NoError(t, err)
+			must.Eq(t, tc.fit, fit, must.Sprintf("reason: %q", reason))
+
+			// The plan is not changed.
+			must.True(t, updated.Reservation.Equal(tc.planned))
+		})
+	}
+}

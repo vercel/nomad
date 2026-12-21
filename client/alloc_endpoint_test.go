@@ -193,6 +193,55 @@ func TestAllocations_Restart_ACL(t *testing.T) {
 	}
 }
 
+func TestAllocations_UpdateReservation_ACL(t *testing.T) {
+	ci.Parallel(t)
+
+	server, addr, root, cleanupS := testACLServer(t, nil)
+	defer cleanupS()
+
+	client, cleanupC := TestClient(t, func(c *config.Config) {
+		c.Servers = []string{addr}
+		c.ACLEnabled = true
+	})
+	defer cleanupC()
+
+	job := mock.BatchJob()
+	job.TaskGroups[0].Count = 1
+	job.TaskGroups[0].Tasks[0].Config = map[string]interface{}{
+		"run_for": "20s",
+	}
+
+	// Wait for client to be running job
+	alloc := testutil.WaitForRunningWithToken(t, server.RPC, job, root.SecretID)[0]
+
+	update := func(token string) error {
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:     alloc.ID,
+			Reservation: &nstructs.AllocReservation{MemoryMB: new(int64(0))},
+		}
+		req.AuthToken = token
+		req.Namespace = nstructs.DefaultNamespace
+		var resp nstructs.GenericResponse
+		return client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+	}
+
+	// No token.
+	must.ErrorContains(t, update(""), nstructs.ErrPermissionDenied.Error())
+
+	// A token without alloc-lifecycle.
+	token := mock.CreatePolicyAndToken(t, server.State(), 1005, "invalid",
+		mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityReadJob}))
+	must.EqError(t, update(token.SecretID), nstructs.ErrPermissionDenied.Error())
+
+	// A token with alloc-lifecycle.
+	token = mock.CreatePolicyAndToken(t, server.State(), 1007, "valid",
+		mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle}))
+	must.NoError(t, update(token.SecretID))
+
+	// A management token.
+	must.NoError(t, update(root.SecretID))
+}
+
 func TestAllocations_GarbageCollectAll(t *testing.T) {
 	ci.Parallel(t)
 	require := require.New(t)

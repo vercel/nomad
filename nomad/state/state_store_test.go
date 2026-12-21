@@ -10404,3 +10404,101 @@ func nextIndex(s *StateStore) uint64 {
 	index++
 	return index
 }
+
+// TestStateStore_UpdateAllocsFromClient_Reservation asserts that the client is
+// the authority on an allocation's reservation.
+func TestStateStore_UpdateAllocsFromClient_Reservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	update := func(index uint64, r *structs.AllocReservation) *structs.Allocation {
+		t.Helper()
+		req := structs.AllocUpdateRequest{Alloc: []*structs.Allocation{{
+			ID:           alloc.ID,
+			NodeID:       alloc.NodeID,
+			JobID:        alloc.JobID,
+			TaskGroup:    alloc.TaskGroup,
+			ClientStatus: structs.AllocClientStatusRunning,
+			Reservation:  r,
+		}}}
+		must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, index, req))
+		out, err := state.AllocByID(nil, alloc.ID)
+		must.NoError(t, err)
+		return out
+	}
+
+	// A client that predates the reservation never sends one.
+	out := update(1001, nil)
+	must.Nil(t, out.Reservation)
+	must.Eq(t, 500, out.ComparableReservation().Flattened.Cpu.CpuShares)
+
+	// Reduce.
+	released := &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(0))}
+	out = update(1002, released)
+	must.Eq(t, released, out.Reservation)
+	must.Eq(t, 1002, out.ModifyIndex)
+	must.Eq(t, 50, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 0, out.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// Nothing else changes, and the client is not asked to pull the alloc.
+	must.Eq(t, 1000, out.AllocModifyIndex)
+	must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+	must.Eq(t, alloc.NodeID, out.NodeID)
+	must.NotNil(t, out.Job)
+
+	// Restore.
+	out = update(1003, nil)
+	must.Nil(t, out.Reservation)
+	must.Eq(t, 500, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 256, out.ComparableReservation().Flattened.Memory.MemoryMB)
+}
+
+// TestStateStore_UpsertAllocs_KeepsReservation asserts that a plan computed
+// from an older snapshot cannot overwrite the reservation.
+func TestStateStore_UpsertAllocs_KeepsReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc()
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	fromClient := func(index uint64, r *structs.AllocReservation) {
+		t.Helper()
+		req := structs.AllocUpdateRequest{Alloc: []*structs.Allocation{{
+			ID:           alloc.ID,
+			NodeID:       alloc.NodeID,
+			JobID:        alloc.JobID,
+			TaskGroup:    alloc.TaskGroup,
+			ClientStatus: structs.AllocClientStatusRunning,
+			Reservation:  r,
+		}}}
+		must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, index, req))
+	}
+
+	// The scheduler takes its copy before the reservation changes.
+	stale, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	inplace := stale.Copy()
+
+	want := &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64))}
+	fromClient(1001, want)
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1002, []*structs.Allocation{inplace}))
+	out, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+
+	// And a copy taken while reduced cannot undo a restoration.
+	inplace = out.Copy()
+	fromClient(1003, nil)
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1004, []*structs.Allocation{inplace}))
+	out, err = state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Nil(t, out.Reservation)
+}

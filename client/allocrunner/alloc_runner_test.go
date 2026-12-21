@@ -2969,3 +2969,118 @@ func (h *allocPostrunHook) Postrun() error {
 	h.ran = true
 	return h.err
 }
+
+// TestAllocRunner_UpdateReservation asserts that the client owns an
+// allocation's reservation: it is stored locally, sent to the servers, and
+// kept when the servers send an allocation that does not have it.
+func TestAllocRunner_UpdateReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	alloc := mock.BatchAlloc()
+	task := alloc.Job.TaskGroups[0].Tasks[0]
+	task.Driver = "mock_driver"
+	task.Config["run_for"] = "30s"
+
+	conf, cleanup := testAllocRunnerConfig(t, alloc)
+	defer cleanup()
+	conf.StateDB = state.NewMemDB(conf.Logger)
+
+	arIface, err := NewAllocRunner(conf)
+	must.NoError(t, err)
+	ar := arIface.(*allocRunner)
+	go ar.Run()
+
+	updater := conf.StateUpdater.(*MockStateUpdater)
+	sent := func(want *structs.AllocReservation) {
+		t.Helper()
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(func() error {
+				last := updater.Last()
+				if last == nil || last.ClientStatus != structs.AllocClientStatusRunning {
+					return errors.New("alloc not running")
+				}
+				if !last.Reservation.Equal(want) {
+					return fmt.Errorf("sent reservation %v, want %v", last.Reservation, want)
+				}
+				return nil
+			}),
+			wait.Timeout(10*time.Second),
+			wait.Gap(10*time.Millisecond),
+		))
+	}
+	stored := func() *structs.AllocReservation {
+		t.Helper()
+		allocs, _, err := conf.StateDB.GetAllAllocations()
+		must.NoError(t, err)
+		must.Len(t, 1, allocs)
+		return allocs[0].Reservation
+	}
+
+	sent(nil)
+	full := ar.Alloc().ComparableReservation()
+	original := ar.Alloc()
+	ar.AcknowledgeState(&arstate.State{ClientStatus: structs.AllocClientStatusRunning})
+
+	// Invalid reservations are rejected.
+	err = ar.UpdateReservation(&structs.AllocReservation{MemoryMB: new(int64(-1))})
+	must.ErrorContains(t, err, "negative")
+	must.Nil(t, ar.Alloc().Reservation)
+
+	// Reduce.
+	released := &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(0))}
+	must.NoError(t, ar.UpdateReservation(released))
+	must.Eq(t, released, ar.Alloc().Reservation)
+	must.Eq(t, released, stored())
+	must.Zero(t, ar.Alloc().ComparableReservation().Flattened.Cpu.CpuShares)
+	sent(released)
+
+	// The allocation other goroutines hold is not changed, and neither is
+	// what the client enforces.
+	must.Nil(t, original.Reservation)
+	must.Eq(t, alloc.AllocatedResources, ar.Alloc().AllocatedResources)
+
+	// The servers have not acknowledged the reservation, so it is urgent.
+	must.Eq(t, cstructs.AllocUpdatePriorityUrgent, ar.GetUpdatePriority(updater.Last()))
+	ar.AcknowledgeState(&arstate.State{
+		ClientStatus:      updater.Last().ClientStatus,
+		ClientDescription: updater.Last().ClientDescription,
+		TaskStates:        updater.Last().TaskStates,
+		NetworkStatus:     updater.Last().NetworkStatus,
+		Reservation:       released,
+	})
+	must.Eq(t, cstructs.AllocUpdatePriorityNone, ar.GetUpdatePriority(updater.Last()))
+
+	// A server update that predates the reservation does not clear it.
+	update := original.Copy()
+	update.AllocModifyIndex++
+	ar.Update(update)
+	must.Wait(t, wait.InitialSuccess(
+		wait.BoolFunc(func() bool { return ar.Alloc().AllocModifyIndex == update.AllocModifyIndex }),
+		wait.Timeout(10*time.Second),
+		wait.Gap(10*time.Millisecond),
+	))
+	must.Eq(t, released, ar.Alloc().Reservation)
+
+	// Neither does a reconnect.
+	update = original.Copy()
+	update.ClientStatus = structs.AllocClientStatusUnknown
+	update.AllocModifyIndex += 2
+	must.NoError(t, ar.Reconnect(update))
+	must.Eq(t, released, ar.Alloc().Reservation)
+	sent(released)
+
+	// Restore. An empty reservation is stored as none.
+	must.NoError(t, ar.UpdateReservation(&structs.AllocReservation{}))
+	must.Nil(t, ar.Alloc().Reservation)
+	must.Nil(t, stored())
+	must.Eq(t, full.Flattened.Cpu.CpuShares, ar.Alloc().ComparableReservation().Flattened.Cpu.CpuShares)
+	sent(nil)
+
+	// A destroyed allocation is not written back to the state db.
+	destroy(ar)
+	err = ar.UpdateReservation(released)
+	must.ErrorContains(t, err, "terminal")
+	allocs, _, err := conf.StateDB.GetAllAllocations()
+	must.NoError(t, err)
+	must.Len(t, 0, allocs)
+}

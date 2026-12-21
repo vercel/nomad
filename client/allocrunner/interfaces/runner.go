@@ -40,6 +40,8 @@ type AllocRunner interface {
 	GetUpdatePriority(*structs.Allocation) cstructs.AllocUpdatePriority
 	SetClientStatus(string)
 
+	UpdateReservation(*structs.AllocReservation) error
+
 	Signal(taskName, signal string) error
 	RestartTask(taskName string, taskEvent *structs.TaskEvent) error
 	RestartRunning(taskEvent *structs.TaskEvent) error

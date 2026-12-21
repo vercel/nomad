@@ -5,6 +5,8 @@ package structs
 
 import (
 	"container/heap"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -96,6 +98,10 @@ type Allocation struct {
 
 	// AllocatedResources is the total resources allocated for the task group.
 	AllocatedResources *AllocatedResources
+
+	// Reservation reduces the CPU and memory the scheduler counts for this
+	// allocation. AllocatedResources is unaffected.
+	Reservation *AllocReservation
 
 	// Metrics associated with this allocation
 	Metrics *AllocMetric
@@ -326,6 +332,7 @@ func (a *Allocation) copyImpl(job bool) *Allocation {
 	}
 
 	na.AllocatedResources = na.AllocatedResources.Copy()
+	na.Reservation = na.Reservation.Copy()
 	na.Resources = na.Resources.Copy()
 	na.SharedResources = na.SharedResources.Copy()
 
@@ -786,6 +793,7 @@ func (a *Allocation) Stub(fields *AllocStubFields) *AllocListStub {
 		RescheduleTracker:     a.RescheduleTracker,
 		PreemptedAllocations:  a.PreemptedAllocations,
 		PreemptedByAllocation: a.PreemptedByAllocation,
+		Reservation:           a.Reservation,
 		CreateIndex:           a.CreateIndex,
 		ModifyIndex:           a.ModifyIndex,
 		CreateTime:            a.CreateTime,
@@ -940,6 +948,108 @@ func (a *Allocation) LastRescheduleFailed() bool {
 		a.RescheduleTracker.LastReschedule != LastRescheduleSuccess
 }
 
+// AllocReservation overrides the CPU and memory the scheduler counts for an
+// allocation. A nil field counts the full amount originally allocated.
+//
+// The client running the allocation is the only writer. It sends the
+// reservation to the servers with its allocation updates.
+type AllocReservation struct {
+	CpuShares *int64
+	MemoryMB  *int64
+}
+
+func (r *AllocReservation) Copy() *AllocReservation {
+	if r == nil {
+		return nil
+	}
+	return &AllocReservation{
+		CpuShares: pointer.Copy(r.CpuShares),
+		MemoryMB:  pointer.Copy(r.MemoryMB),
+	}
+}
+
+// Equal treats nil as a reservation with no fields set, as both count the full
+// allocated amount.
+func (r *AllocReservation) Equal(o *AllocReservation) bool {
+	if r == nil {
+		r = &AllocReservation{}
+	}
+	if o == nil {
+		o = &AllocReservation{}
+	}
+	return pointer.Eq(r.CpuShares, o.CpuShares) && pointer.Eq(r.MemoryMB, o.MemoryMB)
+}
+
+// ComparableReservation returns the allocated resources with the Reservation
+// applied. This is what the scheduler counts.
+func (a *Allocation) ComparableReservation() *ComparableResources {
+	c := a.AllocatedResources.Comparable()
+	if c == nil || a.Reservation == nil {
+		return c
+	}
+	if cpu := a.Reservation.CpuShares; cpu != nil && *cpu < c.Flattened.Cpu.CpuShares {
+		c.Flattened.Cpu.CpuShares = max(*cpu, 0)
+	}
+	if mem := a.Reservation.MemoryMB; mem != nil && *mem < c.Flattened.Memory.MemoryMB {
+		c.Flattened.Memory.MemoryMB = max(*mem, 0)
+	}
+	return c
+}
+
+// ReservationReleases returns whether replacing the Reservation with next
+// reduces the CPU or memory the scheduler counts.
+func (a *Allocation) ReservationReleases(next *AllocReservation) bool {
+	if a.Reservation.Equal(next) {
+		return false
+	}
+	before := a.ComparableReservation()
+	if before == nil {
+		return false
+	}
+	updated := &Allocation{AllocatedResources: a.AllocatedResources, Reservation: next}
+	after := updated.ComparableReservation()
+	return after.Flattened.Cpu.CpuShares < before.Flattened.Cpu.CpuShares ||
+		after.Flattened.Memory.MemoryMB < before.Flattened.Memory.MemoryMB
+}
+
+// ValidateReservation checks that the allocation can take the reservation.
+// Nil restores the full allocated amount.
+func (a *Allocation) ValidateReservation(r *AllocReservation) error {
+	if a.TerminalStatus() {
+		return fmt.Errorf("allocation %q is terminal", a.ID)
+	}
+	full := a.AllocatedResources.Comparable()
+	if full == nil {
+		return fmt.Errorf("allocation %q has no allocated resources", a.ID)
+	}
+	if r == nil {
+		return nil
+	}
+	if cpu := r.CpuShares; cpu != nil {
+		if *cpu < 0 {
+			return errors.New("reservation values must not be negative")
+		}
+		if *cpu > full.Flattened.Cpu.CpuShares {
+			return fmt.Errorf("cpu reservation %d exceeds the allocated %d",
+				*cpu, full.Flattened.Cpu.CpuShares)
+		}
+		// Reserved cores stay exclusive, so their CPU cannot be released.
+		if *cpu < full.Flattened.Cpu.CpuShares && len(full.Flattened.Cpu.ReservedCores) > 0 {
+			return errors.New("cpu reservation cannot be reduced for an allocation with reserved cores")
+		}
+	}
+	if mem := r.MemoryMB; mem != nil {
+		if *mem < 0 {
+			return errors.New("reservation values must not be negative")
+		}
+		if *mem > full.Flattened.Memory.MemoryMB {
+			return fmt.Errorf("memory reservation %d exceeds the allocated %d",
+				*mem, full.Flattened.Memory.MemoryMB)
+		}
+	}
+	return nil
+}
+
 // AllocationDiff is another named type for Allocation (to use the same fields),
 // which is used to represent the delta for an Allocation. If you need a method
 // defined on the al
@@ -958,6 +1068,7 @@ type AllocListStub struct {
 	JobVersion            uint64
 	TaskGroup             string
 	AllocatedResources    *AllocatedResources `json:",omitempty"`
+	Reservation           *AllocReservation   `json:",omitempty"`
 	DesiredStatus         string
 	DesiredDescription    string
 	ClientStatus          string

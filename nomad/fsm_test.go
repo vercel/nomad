@@ -3875,3 +3875,80 @@ func TestFSM_ApplyJob_IdempotencyToken(t *testing.T) {
 	must.NoError(t, err)
 	must.Eq(t, 1, store.IterCount(iter))
 }
+
+// TestFSM_UpdateAllocFromClient_Reservation asserts that a client reducing an
+// allocation's reservation unblocks evaluations, and restoring it does not.
+func TestFSM_UpdateAllocFromClient_Reservation(t *testing.T) {
+	ci.Parallel(t)
+	fsm := testFSM(t)
+	fsm.blockedEvals.SetEnabled(true)
+	state := fsm.State()
+
+	node := mock.Node()
+	must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 1, node))
+
+	alloc := mock.Alloc()
+	alloc.NodeID = node.ID
+	alloc.ClientStatus = structs.AllocClientStatusRunning
+	must.NoError(t, state.UpsertJobSummary(8, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 9, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 10, []*structs.Allocation{alloc}))
+
+	block := func() {
+		t.Helper()
+		eval := mock.Eval()
+		eval.ClassEligibility = map[string]bool{node.ComputedClass: true}
+		// Newer than any unblock below, so that Block does not treat an
+		// earlier unblock as missed.
+		eval.SnapshotIndex = 1000
+		<-fsm.blockedEvals.Block(eval)
+		must.Eq(t, 1, fsm.blockedEvals.Stats().TotalBlocked)
+	}
+	apply := func(index uint64, r *structs.AllocReservation) {
+		t.Helper()
+		req := structs.AllocUpdateRequest{Alloc: []*structs.Allocation{{
+			ID:           alloc.ID,
+			NodeID:       node.ID,
+			ClientStatus: structs.AllocClientStatusRunning,
+			Reservation:  r,
+		}}}
+		buf, err := structs.Encode(structs.AllocClientUpdateRequestType, req)
+		must.NoError(t, err)
+		log := makeLog(buf)
+		log.Index = index
+		must.Nil(t, fsm.Apply(log))
+	}
+
+	// An update without a reservation releases nothing.
+	block()
+	apply(20, nil)
+	time.Sleep(50 * time.Millisecond)
+	must.Eq(t, 1, fsm.blockedEvals.Stats().TotalBlocked)
+
+	// A reduction releases capacity, so blocked evals are unblocked.
+	want := &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(32))}
+	apply(21, want)
+	must.Wait(t, wait.InitialSuccess(
+		wait.BoolFunc(func() bool { return fsm.blockedEvals.Stats().TotalBlocked == 0 }),
+		wait.Timeout(5*time.Second),
+		wait.Gap(10*time.Millisecond),
+	))
+
+	// The reservation is part of the snapshot.
+	fsm2 := testSnapshotRestore(t, fsm)
+	out, err := fsm2.State().AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+	must.Eq(t, 0, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 32, out.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// A restoration releases nothing, so evals stay blocked.
+	block()
+	apply(22, nil)
+	time.Sleep(50 * time.Millisecond)
+	must.Eq(t, 1, fsm.blockedEvals.Stats().TotalBlocked)
+
+	out, err = state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Nil(t, out.Reservation)
+}

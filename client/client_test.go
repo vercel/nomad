@@ -2465,3 +2465,126 @@ func TestClient_AllocPrerunErrorDuringRestore(t *testing.T) {
 	must.Eq(t, expectEvents, actual)
 	test.StrContains(t, ts.Events[3].DisplayMessage, allocrunner.ErrFailHookError.Error())
 }
+
+// TestClient_AllocReservationUpdate asserts that an allocation's reservation
+// set on the client reaches the servers without restarting the task or
+// changing the resources the client enforces.
+func TestClient_AllocReservationUpdate(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, _, cleanupS1 := testServer(t, nil)
+	defer cleanupS1()
+	testutil.WaitForLeader(t, s1.RPC)
+
+	c1, cleanup := TestClient(t, func(c *config.Config) {
+		c.RPCHandler = s1
+	})
+	defer cleanup()
+	waitTilNodeReady(c1, t)
+
+	job := mock.Job()
+	job.TaskGroups[0].Count = 1
+	job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+	job.TaskGroups[0].Tasks[0].Config = map[string]any{"run_for": "10m"}
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	alloc.JobID = job.ID
+	alloc.Job = job
+	alloc.NodeID = c1.Node().ID
+
+	// The client has never run this allocation, so it does not keep a
+	// reservation the servers have for it.
+	alloc.Reservation = &structs.AllocReservation{CpuShares: new(int64(0))}
+
+	state := s1.State()
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 100, nil, job))
+	must.NoError(t, state.UpsertJobSummary(101, mock.JobSummary(alloc.JobID)))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 102, []*structs.Allocation{alloc}))
+
+	eventually := func(fn func() error) {
+		t.Helper()
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(fn),
+			wait.Timeout(20*time.Second),
+			wait.Gap(50*time.Millisecond),
+		))
+	}
+
+	var started time.Time
+	eventually(func() error {
+		out, err := state.AllocByID(nil, alloc.ID)
+		if err != nil {
+			return err
+		}
+		ts := out.TaskStates["web"]
+		if out.ClientStatus != structs.AllocClientStatusRunning || ts == nil || ts.StartedAt.IsZero() {
+			return fmt.Errorf("alloc not running: %s", out.ClientStatus)
+		}
+		if out.Reservation != nil {
+			return fmt.Errorf("server has reservation %v", out.Reservation)
+		}
+		started = ts.StartedAt
+		return nil
+	})
+	must.Eq(t, 500, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+
+	update := func(allocID string, r *structs.AllocReservation) error {
+		req := &structs.AllocUpdateReservationRequest{AllocID: allocID, Reservation: r}
+		var resp structs.GenericResponse
+		return c1.ClientRPC("Allocations.UpdateReservation", req, &resp)
+	}
+	// synced waits for the servers to have the reservation, then asserts
+	// the task was left alone.
+	synced := func(want *structs.AllocReservation) {
+		t.Helper()
+		eventually(func() error {
+			out, err := state.AllocByID(nil, alloc.ID)
+			if err != nil {
+				return err
+			}
+			if !out.Reservation.Equal(want) {
+				return fmt.Errorf("server has reservation %v, want %v", out.Reservation, want)
+			}
+			return nil
+		})
+
+		out, err := state.AllocByID(nil, alloc.ID)
+		must.NoError(t, err)
+		must.Eq(t, c1.Node().ID, out.NodeID)
+		must.Eq(t, structs.AllocDesiredStatusRun, out.DesiredStatus)
+		must.Eq(t, structs.AllocClientStatusRunning, out.ClientStatus)
+		must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+		must.Eq(t, started, out.TaskStates["web"].StartedAt)
+		must.Eq(t, 0, out.TaskStates["web"].Restarts)
+		must.True(t, out.TaskStates["web"].FinishedAt.IsZero())
+
+		// The servers did not ask the client to pull the allocation.
+		must.Eq(t, 102, out.AllocModifyIndex)
+	}
+
+	// Unknown allocations and invalid reservations are rejected.
+	err := update(uuid.Generate(), nil)
+	must.True(t, structs.IsErrUnknownAllocation(err), must.Sprintf("got: %v", err))
+
+	err = update(alloc.ID, &structs.AllocReservation{CpuShares: new(int64(501))})
+	code, msg, ok := structs.CodeFromRPCCodedErr(err)
+	must.True(t, ok, must.Sprintf("got: %v", err))
+	must.Eq(t, 400, code)
+	must.StrContains(t, msg, "exceeds")
+
+	// Reduce, twice, then restore.
+	res := &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64))}
+	must.NoError(t, update(alloc.ID, res))
+	must.Eq(t, 50, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, 64, c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+	synced(res)
+
+	res = &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(32))}
+	must.NoError(t, update(alloc.ID, res))
+	must.Eq(t, 0, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	synced(res)
+
+	must.NoError(t, update(alloc.ID, nil))
+	must.Eq(t, 500, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, 256, c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+	synced(nil)
+}

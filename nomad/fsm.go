@@ -1029,11 +1029,16 @@ func (n *nomadFSM) applyAllocClientUpdate(msgType structs.MessageType, buf []byt
 	ws := memdb.NewWatchSet()
 
 	followupEvalsToCancel := []string{}
+	released := map[string]bool{}
 	// Updating the allocs with the job id and task group name
 	for _, alloc := range req.Alloc {
 		if existing, _ := n.state.AllocByID(ws, alloc.ID); existing != nil {
 			alloc.JobID = existing.JobID
 			alloc.TaskGroup = existing.TaskGroup
+
+			if existing.ReservationReleases(alloc.Reservation) {
+				released[alloc.ID] = true
+			}
 
 			// a reconnecting alloc has a followup eval which will be stuck in
 			// pending, blocking new evals for failure of this alloc. The
@@ -1054,10 +1059,11 @@ func (n *nomadFSM) applyAllocClientUpdate(msgType structs.MessageType, buf []byt
 	n.handleUpsertedEvals(req.Evals)
 
 	// Unblock evals for the nodes computed node class if the client has
-	// finished running an allocation.
+	// finished running an allocation or reduced its reservation.
 	for _, alloc := range req.Alloc {
 		if alloc.ClientStatus == structs.AllocClientStatusComplete ||
-			alloc.ClientStatus == structs.AllocClientStatusFailed {
+			alloc.ClientStatus == structs.AllocClientStatusFailed ||
+			released[alloc.ID] {
 			nodeID := alloc.NodeID
 			node, err := n.state.NodeByID(ws, nodeID)
 			if err != nil || node == nil {

@@ -133,6 +133,9 @@ func (ar *emptyAllocRunner) SetClientStatus(status string) {
 }
 
 func (ar *emptyAllocRunner) Signal(taskName, signal string) error { return nil }
+
+func (ar *emptyAllocRunner) UpdateReservation(*structs.AllocReservation) error { return nil }
+
 func (ar *emptyAllocRunner) RestartTask(taskName string, taskEvent *structs.TaskEvent) error {
 	return nil
 }

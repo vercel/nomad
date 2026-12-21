@@ -1599,3 +1599,151 @@ func TestAllocation_Canonicalize_Old(t *testing.T) {
 
 	must.Eq(t, expected, alloc.AllocatedResources)
 }
+
+func reservationTestAlloc(cpu, mem int64, cores ...uint16) *Allocation {
+	return &Allocation{
+		ID:            "alloc",
+		DesiredStatus: AllocDesiredStatusRun,
+		ClientStatus:  AllocClientStatusRunning,
+		AllocatedResources: &AllocatedResources{
+			Tasks: map[string]*AllocatedTaskResources{
+				"web": {
+					Cpu:    AllocatedCpuResources{CpuShares: cpu, ReservedCores: cores},
+					Memory: AllocatedMemoryResources{MemoryMB: mem},
+				},
+			},
+		},
+	}
+}
+
+func TestAllocation_ComparableReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	cases := []struct {
+		name        string
+		reservation *AllocReservation
+		cpu, mem    int64
+	}{
+		{name: "none", cpu: 1000, mem: 1024},
+		{name: "empty", reservation: &AllocReservation{}, cpu: 1000, mem: 1024},
+		{name: "cpu only", reservation: &AllocReservation{CpuShares: new(int64(100))}, cpu: 100, mem: 1024},
+		{name: "memory only", reservation: &AllocReservation{MemoryMB: new(int64(64))}, cpu: 1000, mem: 64},
+		{
+			name:        "both",
+			reservation: &AllocReservation{CpuShares: new(int64(100)), MemoryMB: new(int64(64))},
+			cpu:         100, mem: 64,
+		},
+		{
+			name:        "zero counts nothing",
+			reservation: &AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(0))},
+			cpu:         0, mem: 0,
+		},
+		{name: "zero cpu only", reservation: &AllocReservation{CpuShares: new(int64(0))}, cpu: 0, mem: 1024},
+		{
+			// An in-place job update can shrink the allocated resources
+			// below an existing override.
+			name:        "never above allocated",
+			reservation: &AllocReservation{CpuShares: new(int64(5000)), MemoryMB: new(int64(5000))},
+			cpu:         1000, mem: 1024,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alloc := reservationTestAlloc(1000, 1024)
+			alloc.Reservation = tc.reservation
+
+			got := alloc.ComparableReservation()
+			must.Eq(t, tc.cpu, got.Flattened.Cpu.CpuShares)
+			must.Eq(t, tc.mem, got.Flattened.Memory.MemoryMB)
+
+			// The allocated resources are what the client enforces and
+			// must never change.
+			must.Eq(t, 1000, alloc.AllocatedResources.Tasks["web"].Cpu.CpuShares)
+			must.Eq(t, 1024, alloc.AllocatedResources.Tasks["web"].Memory.MemoryMB)
+		})
+	}
+
+	must.Nil(t, (&Allocation{}).ComparableReservation())
+}
+
+func TestAllocation_ValidateReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	i := func(v int64) *int64 { return &v }
+	r := func(cpu, mem *int64) *AllocReservation {
+		return &AllocReservation{CpuShares: cpu, MemoryMB: mem}
+	}
+
+	alloc := reservationTestAlloc(1000, 1024)
+	must.NoError(t, alloc.ValidateReservation(nil))
+	must.NoError(t, alloc.ValidateReservation(r(nil, nil)))
+	must.NoError(t, alloc.ValidateReservation(r(i(0), i(0))))
+	must.NoError(t, alloc.ValidateReservation(r(i(1), i(1))))
+	must.NoError(t, alloc.ValidateReservation(r(i(100), nil)))
+	must.NoError(t, alloc.ValidateReservation(r(nil, i(100))))
+	must.NoError(t, alloc.ValidateReservation(r(i(1000), i(1024))))
+	must.ErrorContains(t, alloc.ValidateReservation(r(i(-1), nil)), "negative")
+	must.ErrorContains(t, alloc.ValidateReservation(r(nil, i(-1))), "negative")
+	must.ErrorContains(t, alloc.ValidateReservation(r(i(1001), nil)), "cpu reservation 1001 exceeds")
+	must.ErrorContains(t, alloc.ValidateReservation(r(nil, i(1025))), "memory reservation 1025 exceeds")
+
+	pinned := reservationTestAlloc(2000, 1024, 0, 1)
+	must.ErrorContains(t, pinned.ValidateReservation(r(i(100), nil)), "reserved cores")
+	must.ErrorContains(t, pinned.ValidateReservation(r(i(0), nil)), "reserved cores")
+	must.NoError(t, pinned.ValidateReservation(r(nil, i(100))))
+	must.NoError(t, pinned.ValidateReservation(r(nil, i(0))))
+	must.NoError(t, pinned.ValidateReservation(r(i(2000), i(100))))
+
+	stopped := reservationTestAlloc(1000, 1024)
+	stopped.DesiredStatus = AllocDesiredStatusStop
+	must.ErrorContains(t, stopped.ValidateReservation(r(i(100), i(100))), "terminal")
+	must.ErrorContains(t, stopped.ValidateReservation(nil), "terminal")
+
+	must.ErrorContains(t, (&Allocation{}).ValidateReservation(r(i(1), i(1))), "no allocated resources")
+}
+
+func TestAllocReservation_Equal(t *testing.T) {
+	ci.Parallel(t)
+	i := func(v int64) *int64 { return &v }
+
+	// Nil and empty both count the full amount.
+	var none *AllocReservation
+	must.True(t, none.Equal(nil))
+	must.True(t, none.Equal(&AllocReservation{}))
+	must.True(t, (&AllocReservation{}).Equal(nil))
+	must.False(t, none.Equal(&AllocReservation{CpuShares: i(0)}))
+
+	// Zero and "full" are different values.
+	zero := &AllocReservation{CpuShares: i(0)}
+	must.True(t, zero.Equal(&AllocReservation{CpuShares: i(0)}))
+	must.False(t, zero.Equal(nil))
+	must.False(t, zero.Equal(&AllocReservation{CpuShares: i(0), MemoryMB: i(0)}))
+
+	// Copies do not share values.
+	c := zero.Copy()
+	*c.CpuShares = 7
+	must.Eq(t, 0, *zero.CpuShares)
+	must.False(t, zero.Equal(c))
+	must.Nil(t, none.Copy())
+}
+
+func TestAllocation_ReservationReleases(t *testing.T) {
+	ci.Parallel(t)
+	i := func(v int64) *int64 { return &v }
+
+	alloc := reservationTestAlloc(1000, 1024)
+	must.False(t, alloc.ReservationReleases(nil))
+	must.False(t, alloc.ReservationReleases(&AllocReservation{CpuShares: i(1000)}))
+	must.True(t, alloc.ReservationReleases(&AllocReservation{CpuShares: i(999)}))
+	must.True(t, alloc.ReservationReleases(&AllocReservation{MemoryMB: i(0)}))
+
+	alloc.Reservation = &AllocReservation{CpuShares: i(100), MemoryMB: i(100)}
+	must.False(t, alloc.ReservationReleases(nil))
+	must.False(t, alloc.ReservationReleases(alloc.Reservation))
+	must.False(t, alloc.ReservationReleases(&AllocReservation{CpuShares: i(200), MemoryMB: i(100)}))
+
+	// One value going down releases capacity even if the other goes up.
+	must.True(t, alloc.ReservationReleases(&AllocReservation{CpuShares: i(1000), MemoryMB: i(50)}))
+
+	must.False(t, (&Allocation{}).ReservationReleases(&AllocReservation{CpuShares: i(0)}))
+}

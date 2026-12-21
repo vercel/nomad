@@ -1099,6 +1099,16 @@ func (c *Client) GetPauseAllocation(allocID, task string) (structs.TaskScheduleS
 	return ar.GetTaskPauseState(task)
 }
 
+// UpdateAllocReservation replaces the CPU and memory the scheduler counts for
+// the allocation.
+func (c *Client) UpdateAllocReservation(allocID string, r *structs.AllocReservation) error {
+	ar, err := c.getAllocRunner(allocID)
+	if err != nil {
+		return err
+	}
+	return ar.UpdateReservation(r)
+}
+
 // CollectAllocation garbage collects a single allocation on a node. Returns
 // true if alloc was found and garbage collected; otherwise false.
 func (c *Client) CollectAllocation(allocID string) bool {
@@ -2383,6 +2393,7 @@ func (c *Client) AllocStateUpdated(alloc *structs.Allocation) {
 	stripped.ClientDescription = alloc.ClientDescription
 	stripped.DeploymentStatus = alloc.DeploymentStatus
 	stripped.NetworkStatus = alloc.NetworkStatus
+	stripped.Reservation = alloc.Reservation
 
 	c.pendingUpdates.add(stripped)
 }
@@ -2447,6 +2458,7 @@ func (c *Client) allocSync() {
 						DeploymentStatus:  update.DeploymentStatus,
 						TaskStates:        update.TaskStates,
 						NetworkStatus:     update.NetworkStatus,
+						Reservation:       update.Reservation,
 					})
 				}
 			}
@@ -2910,6 +2922,9 @@ func (c *Client) updateAlloc(update *structs.Allocation) {
 		return
 	}
 
+	// The client owns the reservation, and the server's copy may be stale.
+	update.Reservation = alloc.Reservation
+
 	// Update local copy of alloc
 	if err := c.stateDB.PutAllocation(update); err != nil {
 		c.logger.Error("error persisting updated alloc locally", "error", err, "alloc_id", update.ID)
@@ -2929,6 +2944,10 @@ func (c *Client) addAlloc(alloc *structs.Allocation, migrateToken string) error 
 		c.logger.Debug("dropping duplicate add allocation request", "alloc_id", alloc.ID)
 		return nil
 	}
+
+	// The client owns the reservation. It has no record of this allocation,
+	// so any reservation is left over from a run this client has lost.
+	alloc.Reservation = nil
 
 	// Initialize local copy of alloc before creating the alloc runner so
 	// we can't end up with an alloc runner that does not have an alloc.
@@ -3458,7 +3477,7 @@ func (c *Client) getAllocatedResources(selfNode *structs.Node) *structs.Comparab
 		}
 
 		// Add the resources
-		allocated.Add(alloc.AllocatedResources.Comparable())
+		allocated.Add(alloc.ComparableReservation())
 
 		// Add the used network
 		if alloc.AllocatedResources != nil {

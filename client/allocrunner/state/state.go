@@ -32,6 +32,10 @@ type State struct {
 
 	// NetworkStatus captures network details not known until runtime
 	NetworkStatus *structs.AllocNetworkStatus
+
+	// Reservation is only set on the state last acknowledged by the servers.
+	// The current reservation is on the allocation.
+	Reservation *structs.AllocReservation
 }
 
 // SetDeploymentStatus is a helper for updating the client-controlled
@@ -71,6 +75,7 @@ func (s *State) Copy() *State {
 		DeploymentStatus:       s.DeploymentStatus.Copy(),
 		TaskStates:             taskStates,
 		NetworkStatus:          s.NetworkStatus.Copy(),
+		Reservation:            s.Reservation.Copy(),
 	}
 }
 

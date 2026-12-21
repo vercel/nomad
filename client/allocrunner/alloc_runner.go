@@ -460,8 +460,49 @@ func (ar *allocRunner) Alloc() *structs.Allocation {
 
 func (ar *allocRunner) setAlloc(updated *structs.Allocation) {
 	ar.allocLock.Lock()
+	// The client owns the reservation, and the server's copy may be stale.
+	updated.Reservation = ar.alloc.Reservation
 	ar.alloc = updated
 	ar.allocLock.Unlock()
+}
+
+// UpdateReservation replaces the CPU and memory the scheduler counts for the
+// allocation. It is stored with the local allocation and sent to the servers
+// with the next allocation update.
+func (ar *allocRunner) UpdateReservation(r *structs.AllocReservation) error {
+	// Hold the lock so that a destroyed allocation is not written back to
+	// the state db.
+	ar.destroyedLock.Lock()
+	defer ar.destroyedLock.Unlock()
+	if ar.destroyed {
+		return fmt.Errorf("allocation %q is terminal", ar.id)
+	}
+
+	ar.allocLock.Lock()
+	defer ar.allocLock.Unlock()
+
+	if err := ar.alloc.ValidateReservation(r); err != nil {
+		return err
+	}
+	if ar.alloc.Reservation.Equal(r) {
+		return nil
+	}
+
+	// Other goroutines hold ar.alloc, so replace it instead of changing it.
+	updated := new(structs.Allocation)
+	*updated = *ar.alloc
+	updated.Reservation = r.Copy()
+	if updated.Reservation.Equal(nil) {
+		updated.Reservation = nil
+	}
+	if err := ar.stateDB.PutAllocation(updated); err != nil {
+		return fmt.Errorf("failed to store reservation: %w", err)
+	}
+	ar.alloc = updated
+
+	// Send the reservation to the servers.
+	ar.TaskStateUpdated()
+	return nil
 }
 
 // GetAllocDir returns the alloc dir which is safe for concurrent use.
@@ -858,8 +899,9 @@ func (ar *allocRunner) clientAlloc(taskStates map[string]*structs.TaskState) *st
 	ar.state.TaskStates = taskStates
 
 	a := &structs.Allocation{
-		ID:         ar.id,
-		TaskStates: taskStates,
+		ID:          ar.id,
+		TaskStates:  taskStates,
+		Reservation: ar.Alloc().Reservation,
 	}
 
 	if d := ar.state.DeploymentStatus; d != nil {
@@ -1592,6 +1634,10 @@ func (ar *allocRunner) GetUpdatePriority(a *structs.Allocation) cstructs.AllocUp
 
 	switch {
 	case last.ClientStatus != a.ClientStatus:
+		return cstructs.AllocUpdatePriorityUrgent
+	case !last.Reservation.Equal(a.Reservation):
+		// The scheduler places allocations against the wrong capacity until
+		// it has the reservation.
 		return cstructs.AllocUpdatePriorityUrgent
 	case last.ClientDescription != a.ClientDescription:
 		return cstructs.AllocUpdatePriorityTypical

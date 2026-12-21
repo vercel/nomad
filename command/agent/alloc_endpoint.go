@@ -245,6 +245,8 @@ func (s *HTTPServer) ClientAllocRequest(resp http.ResponseWriter, req *http.Requ
 		return s.allocSignal(allocID, resp, req)
 	case "pause":
 		return s.allocPause(allocID, resp, req)
+	case "reservation":
+		return s.allocUpdateReservation(allocID, resp, req)
 	}
 
 	return nil, CodedError(404, resourceNotFoundErr)
@@ -326,6 +328,39 @@ func (s *HTTPServer) allocRestart(allocID string, resp http.ResponseWriter, req 
 		if structs.IsErrNoNodeConn(rpcErr) || structs.IsErrUnknownAllocation(rpcErr) || structs.IsErrUnknownNode(rpcErr) {
 			rpcErr = CodedError(404, rpcErr.Error())
 		}
+	}
+
+	return reply, rpcErr
+}
+
+// allocUpdateReservation replaces the CPU and memory the scheduler counts for
+// an allocation. The client running the allocation owns the reservation, so
+// unlike the other allocation endpoints the request is not forwarded: it must
+// be sent to the agent running the allocation.
+func (s *HTTPServer) allocUpdateReservation(allocID string, resp http.ResponseWriter, req *http.Request) (interface{}, error) {
+	if !(req.Method == http.MethodPost || req.Method == http.MethodPut) {
+		return nil, CodedError(http.StatusMethodNotAllowed, ErrInvalidMethod)
+	}
+	if s.agent.Client() == nil {
+		return nil, clientNotRunning
+	}
+
+	// Build the request and parse the ACL token
+	args := structs.AllocUpdateReservationRequest{
+		AllocID: allocID,
+	}
+	s.parse(resp, req, &args.QueryOptions.Region, &args.QueryOptions)
+
+	// The body is the reservation. An empty body restores the full amount.
+	err := json.NewDecoder(req.Body).Decode(&args.Reservation)
+	if err != nil && err != io.EOF {
+		return nil, CodedError(http.StatusBadRequest, err.Error())
+	}
+
+	var reply structs.GenericResponse
+	rpcErr := s.agent.Client().ClientRPC("Allocations.UpdateReservation", &args, &reply)
+	if structs.IsErrUnknownAllocation(rpcErr) {
+		rpcErr = CodedError(http.StatusNotFound, rpcErr.Error())
 	}
 
 	return reply, rpcErr

@@ -1210,6 +1210,18 @@ type AllocRestartRequest struct {
 	QueryOptions
 }
 
+// AllocUpdateReservationRequest replaces an allocation's Reservation. It is
+// handled by the client running the allocation.
+type AllocUpdateReservationRequest struct {
+	AllocID string
+
+	// Reservation is the new reservation. Nil, or a nil field, restores the
+	// full allocated amount.
+	Reservation *AllocReservation
+
+	QueryOptions
+}
+
 // PeriodicForceRequest is used to force a specific periodic job.
 type PeriodicForceRequest struct {
 	JobID string

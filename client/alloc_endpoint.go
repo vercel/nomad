@@ -155,6 +155,32 @@ func (a *Allocations) Restart(args *nstructs.AllocRestartRequest, reply *nstruct
 	return a.c.RestartAllocation(args.AllocID, args.TaskName, args.AllTasks)
 }
 
+// UpdateReservation replaces the CPU and memory the scheduler counts for an
+// allocation, without changing its runtime limits. The client sends the
+// reservation to the servers with its next allocation update.
+func (a *Allocations) UpdateReservation(args *nstructs.AllocUpdateReservationRequest, reply *nstructs.GenericResponse) error {
+	defer metrics.MeasureSince([]string{"client", "allocations", "update_reservation"}, time.Now())
+
+	alloc, err := a.c.GetAlloc(args.AllocID)
+	if err != nil {
+		return err
+	}
+
+	// Check namespace alloc-lifecycle permission.
+	if aclObj, err := a.c.ResolveToken(args.AuthToken); err != nil {
+		return err
+	} else if !aclObj.AllowNsOp(alloc.Namespace, acl.NamespaceCapabilityAllocLifecycle) {
+		return nstructs.ErrPermissionDenied
+	}
+
+	// Fail fast; the alloc runner repeats this check.
+	if err := alloc.ValidateReservation(args.Reservation); err != nil {
+		return nstructs.NewErrRPCCoded(http.StatusBadRequest, err.Error())
+	}
+
+	return a.c.UpdateAllocReservation(args.AllocID, args.Reservation)
+}
+
 // Stats is used to collect allocation statistics
 func (a *Allocations) Stats(args *cstructs.AllocStatsRequest, reply *cstructs.AllocStatsResponse) error {
 	defer metrics.MeasureSince([]string{"client", "allocations", "stats"}, time.Now())

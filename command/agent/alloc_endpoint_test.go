@@ -6,6 +6,7 @@ package agent
 import (
 	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/go-msgpack/v2/codec"
 	"github.com/hashicorp/nomad/acl"
+	"github.com/hashicorp/nomad/api"
 	"github.com/hashicorp/nomad/ci"
 	"github.com/hashicorp/nomad/client/allocdir"
 	cstructs "github.com/hashicorp/nomad/client/structs"
@@ -755,6 +757,115 @@ func TestHTTP_AllocSnapshot_WithMigrateToken(t *testing.T) {
 
 // TestHTTP_AllocSnapshot_Atomic ensures that when a client encounters an error
 // snapshotting a valid tar is not returned.
+func TestHTTP_AllocUpdateReservation(t *testing.T) {
+	ci.Parallel(t)
+	httpTest(t, func(c *Config) {
+		// Disable the schedulers
+		c.Server.NumSchedulers = new(0)
+	}, func(s *TestAgent) {
+		state := s.server.State()
+		alloc := mock.Alloc() // 500 MHz, 256 MB
+		alloc.Job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+		alloc.Job.TaskGroups[0].Tasks[0].Config = map[string]interface{}{
+			"run_for": "30s",
+		}
+		alloc.NodeID = s.client.NodeID()
+		must.NoError(t, state.UpsertJobSummary(998, mock.JobSummary(alloc.JobID)))
+		must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+		must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc.Copy()}))
+
+		// Wait for the client to run it
+		testutil.WaitForResult(func() (bool, error) {
+			if _, err := s.client.GetAllocState(alloc.ID); err != nil {
+				return false, err
+			}
+			serverAlloc, err := state.AllocByID(nil, alloc.ID)
+			if err != nil {
+				return false, err
+			}
+			return serverAlloc.ClientStatus == structs.AllocClientStatusRunning, errors.New(serverAlloc.ClientStatus)
+		}, func(err error) {
+			t.Fatalf("client not running alloc: %v", err)
+		})
+
+		put := func(id string, body any) error {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodPut, "/v1/client/allocation/"+id+"/reservation", encodeReq(body))
+			must.NoError(t, err)
+			_, err = s.Server.ClientAllocRequest(httptest.NewRecorder(), req)
+			return err
+		}
+		// synced waits for the client to send the reservation to the server,
+		// and returns the allocation as an API consumer reads it.
+		synced := func(want *api.AllocReservation) *api.Allocation {
+			t.Helper()
+			var detail api.Allocation
+			testutil.WaitForResult(func() (bool, error) {
+				req, err := http.NewRequest(http.MethodGet, "/v1/allocation/"+alloc.ID, nil)
+				must.NoError(t, err)
+				obj, err := s.Server.AllocSpecificRequest(httptest.NewRecorder(), req)
+				must.NoError(t, err)
+				buf, err := json.Marshal(obj)
+				must.NoError(t, err)
+				detail = api.Allocation{}
+				must.NoError(t, json.Unmarshal(buf, &detail))
+				return reflect.DeepEqual(want, detail.Reservation), fmt.Errorf("server has reservation %v", detail.Reservation)
+			}, func(err error) {
+				t.Fatalf("reservation not synced: %v", err)
+			})
+			return &detail
+		}
+
+		// Reduce.
+		want := &api.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(64))}
+		must.NoError(t, put(alloc.ID, want))
+
+		// The detail and list endpoints report it.
+		detail := synced(want)
+		must.Eq(t, 500, detail.AllocatedResources.Tasks["web"].Cpu.CpuShares)
+		must.Eq(t, structs.AllocClientStatusRunning, detail.ClientStatus)
+
+		req, err := http.NewRequest(http.MethodGet, "/v1/allocations", nil)
+		must.NoError(t, err)
+		obj, err := s.Server.AllocsRequest(httptest.NewRecorder(), req)
+		must.NoError(t, err)
+		buf, err := json.Marshal(obj)
+		must.NoError(t, err)
+		var list []*api.AllocationListStub
+		must.NoError(t, json.Unmarshal(buf, &list))
+		must.Len(t, 1, list)
+		must.Eq(t, want, list[0].Reservation)
+
+		// Invalid reservations are a 400.
+		err = put(alloc.ID, &api.AllocReservation{CpuShares: new(int64(501))})
+		code, _ := errCodeFromHandler(err)
+		must.Eq(t, http.StatusBadRequest, code, must.Sprintf("got: %v", err))
+
+		// Restore with an empty reservation.
+		must.NoError(t, put(alloc.ID, &api.AllocReservation{}))
+		synced(nil)
+
+		// Unknown allocations are a 404, as are all allocations on an agent
+		// that predates the endpoint.
+		err = put(uuid.Generate(), want)
+		code, _ = errCodeFromHandler(err)
+		must.Eq(t, http.StatusNotFound, code, must.Sprintf("got: %v", err))
+
+		// Only writes are allowed.
+		req, err = http.NewRequest(http.MethodGet, "/v1/client/allocation/"+alloc.ID+"/reservation", nil)
+		must.NoError(t, err)
+		_, err = s.Server.ClientAllocRequest(httptest.NewRecorder(), req)
+		must.ErrorContains(t, err, ErrInvalidMethod)
+
+		// The request is not forwarded, so it needs a client.
+		c := s.client
+		s.client = nil
+		err = put(alloc.ID, want)
+		s.client = c
+		must.ErrorContains(t, err, "not running a Nomad Client")
+	})
+}
+
 func TestHTTP_AllocSnapshot_Atomic(t *testing.T) {
 	ci.Parallel(t)
 	httpTest(t, func(c *Config) {
