@@ -1045,14 +1045,10 @@ func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.Allo
 	ar.stateLock.Unlock()
 	ar.destroyedLock.Unlock()
 
-	states := make(map[string]*structs.TaskState, len(ar.tasks))
-	for name, tr := range ar.tasks {
-		states[name] = tr.TaskState()
-	}
-
-	calloc := ar.clientAlloc(states)
-	ar.stateUpdater.AllocStateUpdated(calloc)
-	ar.allocBroadcaster.Send(calloc)
+	// Emit through handleTaskStateUpdates so all AllocStateUpdated snapshots
+	// are serialized and a concurrent task-state update cannot overwrite a
+	// newer reservation in pendingUpdates.
+	ar.TaskStateUpdated()
 
 	return newRes.Copy(), nil
 }
