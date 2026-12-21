@@ -39,6 +39,7 @@ import (
 	"github.com/hashicorp/nomad/client/taskenv"
 	"github.com/hashicorp/nomad/client/vaultclient"
 	"github.com/hashicorp/nomad/client/widmgr"
+	"github.com/hashicorp/nomad/helper/pointer"
 	"github.com/hashicorp/nomad/helper/users/dynamic"
 	"github.com/hashicorp/nomad/nomad/structs"
 	"github.com/hashicorp/nomad/plugins/device"
@@ -492,9 +493,15 @@ func (ar *allocRunner) Restore() error {
 		return err
 	}
 
+	res, err := ar.stateDB.GetReservation(ar.id)
+	if err != nil {
+		return err
+	}
+
 	ar.stateLock.Lock()
 	ar.state.DeploymentStatus = ds
 	ar.state.NetworkStatus = ns
+	ar.state.Reservation = res
 	ar.stateLock.Unlock()
 
 	states := make(map[string]*structs.TaskState)
@@ -866,6 +873,10 @@ func (ar *allocRunner) clientAlloc(taskStates map[string]*structs.TaskState) *st
 		a.DeploymentStatus = d.Copy()
 	}
 
+	if r := ar.state.Reservation; r != nil {
+		a.Reservation = r.Copy()
+	}
+
 	// Compute the ClientStatus
 	if ar.state.MaxRunDurationExceeded {
 		a.ClientStatus = structs.AllocClientStatusComplete
@@ -986,6 +997,51 @@ func (ar *allocRunner) NetworkStatus() *structs.AllocNetworkStatus {
 	ar.stateLock.Lock()
 	defer ar.stateLock.Unlock()
 	return ar.state.NetworkStatus.Copy()
+}
+
+// SetReservation overrides the CPU and memory the scheduler counts for this
+// allocation, persists it locally, and emits an allocation state update to
+// propagate the change to the servers.
+func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.AllocReservation, error) {
+	alloc := ar.Alloc()
+	if err := alloc.ValidateReservation(cpuShares, memoryMB); err != nil {
+		return nil, err
+	}
+	if ar.IsDestroyed() || ar.AllocState().ClientTerminalStatus() {
+		return nil, fmt.Errorf("%w: allocation %q is terminal", structs.ErrInvalidAllocReservation, ar.id)
+	}
+
+	var newRes *structs.AllocReservation
+	if cpuShares != nil || memoryMB != nil {
+		newRes = &structs.AllocReservation{
+			CpuShares: pointer.Copy(cpuShares),
+			MemoryMB:  pointer.Copy(memoryMB),
+		}
+	}
+
+	ar.stateLock.Lock()
+	if ar.state.Reservation.Equal(newRes) {
+		current := ar.state.Reservation.Copy()
+		ar.stateLock.Unlock()
+		return current, nil
+	}
+	if err := ar.stateDB.PutReservation(ar.id, newRes); err != nil {
+		ar.stateLock.Unlock()
+		return nil, err
+	}
+	ar.state.Reservation = newRes
+	ar.stateLock.Unlock()
+
+	states := make(map[string]*structs.TaskState, len(ar.tasks))
+	for name, tr := range ar.tasks {
+		states[name] = tr.TaskState()
+	}
+
+	calloc := ar.clientAlloc(states)
+	ar.stateUpdater.AllocStateUpdated(calloc)
+	ar.allocBroadcaster.Send(calloc)
+
+	return newRes.Copy(), nil
 }
 
 // setIndexes is a helper for forcing alloc state on the alloc runner. This is
@@ -1584,7 +1640,7 @@ func (ar *allocRunner) GetUpdatePriority(a *structs.Allocation) cstructs.AllocUp
 
 	last := ar.lastAcknowledgedState
 	if last == nil {
-		if a.ClientStatus == structs.AllocClientStatusFailed {
+		if a.ClientStatus == structs.AllocClientStatusFailed || !a.Reservation.IsEmpty() {
 			return cstructs.AllocUpdatePriorityUrgent
 		}
 		return cstructs.AllocUpdatePriorityTypical
@@ -1592,6 +1648,8 @@ func (ar *allocRunner) GetUpdatePriority(a *structs.Allocation) cstructs.AllocUp
 
 	switch {
 	case last.ClientStatus != a.ClientStatus:
+		return cstructs.AllocUpdatePriorityUrgent
+	case !last.Reservation.Equal(a.Reservation):
 		return cstructs.AllocUpdatePriorityUrgent
 	case last.ClientDescription != a.ClientDescription:
 		return cstructs.AllocUpdatePriorityTypical

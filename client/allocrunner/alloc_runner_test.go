@@ -2969,3 +2969,99 @@ func (h *allocPostrunHook) Postrun() error {
 	h.ran = true
 	return h.err
 }
+
+// TestAllocRunner_SetReservation_PersistRestoreReconnect verifies that the
+// client owns Reservation: SetReservation validates, persists to stateDB,
+// emits an urgent state update, survives Restore, and is preserved across
+// Reconnect.
+func TestAllocRunner_SetReservation_PersistRestoreReconnect(t *testing.T) {
+	ci.Parallel(t)
+
+	alloc := mock.BatchAlloc()
+	alloc.AllocModifyIndex = 10
+	alloc.ModifyIndex = 10
+	task := alloc.Job.TaskGroups[0].Tasks[0]
+	task.Driver = "mock_driver"
+	task.Config["run_for"] = "2s"
+
+	conf, cleanup := testAllocRunnerConfig(t, alloc)
+	defer cleanup()
+	conf.StateDB = state.NewMemDB(conf.Logger)
+
+	ar, err := NewAllocRunner(conf)
+	must.NoError(t, err)
+	defer destroy(ar)
+	go ar.Run()
+
+	// Wait until prerun has created the alloc dir and started the task.
+	testutil.WaitForResult(func() (bool, error) {
+		as := ar.AllocState()
+		return as.ClientStatus == structs.AllocClientStatusRunning, fmt.Errorf("status: %s", as.ClientStatus)
+	}, func(err error) {
+		t.Fatalf("alloc not running: %v", err)
+	})
+
+	// Invalid values are rejected without persisting.
+	_, err = ar.SetReservation(new(int64(-1)), nil)
+	must.ErrorIs(t, err, structs.ErrInvalidAllocReservation)
+	_, err = ar.SetReservation(new(int64(999999)), nil)
+	must.ErrorIs(t, err, structs.ErrInvalidAllocReservation)
+	must.Nil(t, ar.AllocState().Reservation)
+
+	// Valid reduction persists and marks update as urgent.
+	res, err := ar.SetReservation(new(int64(0)), new(int64(64)))
+	must.NoError(t, err)
+	want := &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(64))}
+	must.Eq(t, want, res)
+	must.Eq(t, want, ar.AllocState().Reservation)
+
+	persisted, err := conf.StateDB.GetReservation(alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, persisted)
+
+	// GetUpdatePriority returns Urgent when Reservation differs from last acked state.
+	ar.AcknowledgeState(&arstate.State{
+		ClientStatus: structs.AllocClientStatusRunning,
+		TaskStates:   ar.AllocState().TaskStates,
+	})
+	must.Eq(t, cstructs.AllocUpdatePriorityUrgent, ar.GetUpdatePriority(&structs.Allocation{
+		ClientStatus: structs.AllocClientStatusRunning,
+		TaskStates:   ar.AllocState().TaskStates,
+		Reservation:  want,
+	}))
+	ar.AcknowledgeState(&arstate.State{
+		ClientStatus: structs.AllocClientStatusRunning,
+		TaskStates:   ar.AllocState().TaskStates,
+		Reservation:  want,
+	})
+	must.Eq(t, cstructs.AllocUpdatePriorityNone, ar.GetUpdatePriority(&structs.Allocation{
+		ClientStatus: structs.AllocClientStatusRunning,
+		TaskStates:   ar.AllocState().TaskStates,
+		Reservation:  want,
+	}))
+
+	// Reconnect preserves the client-owned reservation even if the server copy
+	// has a different (or nil) reservation.
+	update := ar.Alloc().Copy()
+	update.ClientStatus = structs.AllocClientStatusUnknown
+	update.AllocModifyIndex = 20
+	update.ModifyIndex = 20
+	update.Reservation = nil
+	must.NoError(t, ar.Reconnect(update))
+	must.Eq(t, want, ar.AllocState().Reservation)
+
+	// Restore on a fresh runner loads the persisted reservation from stateDB.
+	ar2, err := NewAllocRunner(conf)
+	must.NoError(t, err)
+	must.NoError(t, ar2.Restore())
+	must.Eq(t, want, ar2.AllocState().Reservation)
+
+	// Restoring full reservation clears it locally and in stateDB.
+	res, err = ar.SetReservation(nil, nil)
+	must.NoError(t, err)
+	must.Nil(t, res)
+	must.Nil(t, ar.AllocState().Reservation)
+	persisted, err = conf.StateDB.GetReservation(alloc.ID)
+	must.NoError(t, err)
+	must.Nil(t, persisted)
+}

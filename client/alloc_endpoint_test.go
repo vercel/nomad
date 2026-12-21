@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
@@ -1560,5 +1561,110 @@ func decodeFrames(t *testing.T, p1 net.Conn, frames chan<- *drivers.ExecTaskStre
 		}
 		t.Logf("received message: %#v", msg)
 		frames <- &frame
+	}
+}
+
+func TestAllocations_UpdateReservation_ACL(t *testing.T) {
+	ci.Parallel(t)
+
+	server, root, cleanupS := nomad.TestACLServer(t, nil)
+	defer cleanupS()
+	testutil.WaitForLeader(t, server.RPC)
+
+	client, cleanupC := TestClient(t, func(c *config.Config) {
+		c.RPCHandler = server
+		c.ACLEnabled = true
+	})
+	defer cleanupC()
+	waitTilNodeReady(client, t)
+
+	job := mock.Job()
+	job.TaskGroups[0].Count = 1
+	job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+	job.TaskGroups[0].Tasks[0].Config = map[string]any{"run_for": "10m"}
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	alloc.JobID = job.ID
+	alloc.Job = job
+	alloc.NodeID = client.Node().ID
+
+	must.NoError(t, server.State().UpsertJob(nstructs.MsgTypeTestSetup, 1000, nil, job))
+	must.NoError(t, server.State().UpsertAllocs(nstructs.MsgTypeTestSetup, 1001, []*nstructs.Allocation{alloc}))
+
+	testutil.WaitForResult(func() (bool, error) {
+		as, err := client.GetAllocState(alloc.ID)
+		if err != nil {
+			return false, err
+		}
+		return as.ClientStatus == nstructs.AllocClientStatusRunning, fmt.Errorf("status: %s", as.ClientStatus)
+	}, func(err error) {
+		t.Fatalf("alloc not running: %v", err)
+	})
+
+	// No token -> permission denied.
+	{
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(50)),
+			MemoryMB:  new(int64(64)),
+		}
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+	}
+
+	// Read-only token -> permission denied.
+	{
+		token := mock.CreatePolicyAndToken(t, server.State(), 1003, "read-only",
+			mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityReadJob}))
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(50)),
+			MemoryMB:  new(int64(64)),
+		}
+		req.AuthToken = token.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+	}
+
+	// Token with alloc-lifecycle succeeds.
+	validToken := mock.CreatePolicyAndToken(t, server.State(), 1005, "alloc-lifecycle",
+		mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle}))
+	{
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(50)),
+			MemoryMB:  new(int64(64)),
+		}
+		req.AuthToken = validToken.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		must.NoError(t, client.ClientRPC("Allocations.UpdateReservation", req, &resp))
+		must.Eq(t, &nstructs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64))}, resp.Reservation)
+	}
+
+	// Invalid reservation returns 400 coded RPC error.
+	{
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(501)),
+		}
+		req.AuthToken = root.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		code, _, ok := nstructs.CodeFromRPCCodedErr(err)
+		must.True(t, ok, must.Sprintf("got: %v", err))
+		must.Eq(t, http.StatusBadRequest, code)
+	}
+
+	// Unknown allocation returns unknown allocation error.
+	{
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   uuid.Generate(),
+			CpuShares: new(int64(10)),
+		}
+		req.AuthToken = root.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		must.True(t, nstructs.IsErrUnknownAllocation(err), must.Sprintf("got: %v", err))
 	}
 }

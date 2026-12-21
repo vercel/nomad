@@ -187,7 +187,7 @@ func (p *Preemptor) SetCandidates(allocs []*structs.Allocation) {
 		if tg != nil && tg.Migrate != nil {
 			maxParallel = tg.Migrate.MaxParallel
 		}
-		p.allocDetails[alloc.ID] = &allocInfo{maxParallel: maxParallel, resources: alloc.AllocatedResources.Comparable()}
+		p.allocDetails[alloc.ID] = &allocInfo{maxParallel: maxParallel, resources: alloc.ComparableReservation()}
 		p.currentAllocs = append(p.currentAllocs, alloc)
 	}
 }
@@ -234,7 +234,8 @@ func (p *Preemptor) PreemptForTaskGroup(resourceAsk *structs.AllocatedResources)
 	}
 
 	// Group candidates by priority, filter out ineligible allocs
-	allocsByPriority := filterAndGroupPreemptibleAllocs(p.jobPriority, p.currentAllocs)
+	candidates := p.filterReleasedAllocs(p.currentAllocs, resourcesNeeded)
+	allocsByPriority := filterAndGroupPreemptibleAllocs(p.jobPriority, candidates)
 
 	var bestAllocs []*structs.Allocation
 	allRequirementsMet := false
@@ -723,6 +724,33 @@ func filterAndGroupPreemptibleAllocs(jobPriority int, current []*structs.Allocat
 	})
 
 	return groupedSortedAllocs
+}
+
+// filterReleasedAllocs removes candidates that are not worth preempting.
+// Preempting only helps if it holds a resource the node lacks for the ask.
+func (p *Preemptor) filterReleasedAllocs(allocs []*structs.Allocation,
+	resourceAsk *structs.ComparableResources) []*structs.Allocation {
+
+	remaining := p.nodeRemainingResources
+	shortCPU := remaining.Flattened.Cpu.CpuShares < resourceAsk.Flattened.Cpu.CpuShares
+	shortMemory := remaining.Flattened.Memory.MemoryMB < resourceAsk.Flattened.Memory.MemoryMB
+	shortDisk := remaining.Shared.DiskMB < resourceAsk.Shared.DiskMB
+
+	var kept []*structs.Allocation
+	for _, alloc := range allocs {
+		if alloc.Reservation == nil {
+			kept = append(kept, alloc)
+			continue
+		}
+		used := p.allocDetails[alloc.ID].resources
+		if shortCPU && used.Flattened.Cpu.CpuShares > 0 ||
+			shortMemory && used.Flattened.Memory.MemoryMB > 0 ||
+			shortDisk && used.Shared.DiskMB > 0 ||
+			len(used.Flattened.Cpu.ReservedCores) > 0 {
+			kept = append(kept, alloc)
+		}
+	}
+	return kept
 }
 
 // filterSuperset is used as a final step to remove

@@ -46,6 +46,12 @@ type StateDB interface {
 	// PutNetworkStatus puts the allocation's network status. It may be nil.
 	PutNetworkStatus(allocID string, ns *structs.AllocNetworkStatus, opts ...WriteOption) error
 
+	// GetReservation gets the allocation's reservation override. It may be nil.
+	GetReservation(allocID string) (*structs.AllocReservation, error)
+
+	// PutReservation sets the allocation's reservation override. It may be nil.
+	PutReservation(allocID string, res *structs.AllocReservation) error
+
 	// PutAcknowledgedState stores an allocation's last acknowledged state or
 	// returns an error if it could not be stored.
 	PutAcknowledgedState(string, *arstate.State, ...WriteOption) error

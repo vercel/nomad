@@ -4,6 +4,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -2464,4 +2465,184 @@ func TestClient_AllocPrerunErrorDuringRestore(t *testing.T) {
 	}
 	must.Eq(t, expectEvents, actual)
 	test.StrContains(t, ts.Events[3].DisplayMessage, allocrunner.ErrFailHookError.Error())
+}
+
+// TestClient_AllocReservationUpdate_Scheduling runs a real server, scheduler,
+// and client end-to-end: updating an allocation's reservation via the client
+// immediately updates client gauges, propagates to the server via
+// Node.UpdateAlloc, unblocks blocked evaluations, allows over-reserving on
+// restore, and never restarts the task or changes AllocatedResources.
+func TestClient_AllocReservationUpdate_Scheduling(t *testing.T) {
+	ci.Parallel(t)
+
+	s1, _, cleanupS1 := testServer(t, nil)
+	defer cleanupS1()
+	testutil.WaitForLeader(t, s1.RPC)
+
+	c1, cleanupC1 := TestClient(t, func(c *config.Config) {
+		c.RPCHandler = s1
+	})
+	defer cleanupC1()
+	waitTilNodeReady(c1, t)
+
+	node, err := s1.State().NodeByID(nil, c1.NodeID())
+	must.NoError(t, err)
+	must.NotNil(t, node)
+	avail := node.NodeResources.Comparable()
+	if node.ReservedResources != nil {
+		avail.Subtract(node.ReservedResources.Comparable())
+	}
+	availCPU := int(avail.Flattened.Cpu.CpuShares)
+	availMem := int(avail.Flattened.Memory.MemoryMB)
+	must.Positive(t, availCPU)
+	must.Positive(t, availMem)
+
+	// Size jobs relative to the fingerprinted node so the test is portable.
+	pausedCPU, pausedMem := (availCPU*3)/4, (availMem*3)/4
+	fillerCPU, fillerMem := availCPU/2, availMem/2
+	smallCPU, smallMem := max(availCPU/20, 10), max(availMem/20, 10)
+
+	eventually := func(fn func() error) {
+		t.Helper()
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(fn),
+			wait.Timeout(20*time.Second),
+			wait.Gap(50*time.Millisecond),
+		))
+	}
+
+	makeJob := func(cpu, memoryMB int) *structs.Job {
+		job := mock.Job()
+		job.Constraints = nil
+		job.TaskGroups[0].Constraints = nil
+		job.TaskGroups[0].Networks = nil
+		job.TaskGroups[0].Services = nil
+		job.TaskGroups[0].Count = 1
+		job.TaskGroups[0].Tasks[0].Services = nil
+		job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+		job.TaskGroups[0].Tasks[0].Config = map[string]any{"run_for": "10m"}
+		job.TaskGroups[0].Tasks[0].Resources.CPU = cpu
+		job.TaskGroups[0].Tasks[0].Resources.MemoryMB = memoryMB
+		return job
+	}
+	registerJob := func(job *structs.Job) {
+		t.Helper()
+		req := &structs.JobRegisterRequest{
+			Job: job,
+			WriteRequest: structs.WriteRequest{
+				Region:    "global",
+				Namespace: job.Namespace,
+			},
+		}
+		var resp structs.JobRegisterResponse
+		must.NoError(t, s1.RPC("Job.Register", req, &resp))
+	}
+	waitRunningAlloc := func(job *structs.Job) *structs.Allocation {
+		t.Helper()
+		var alloc *structs.Allocation
+		eventually(func() error {
+			allocs, err := s1.State().AllocsByJob(nil, job.Namespace, job.ID, true)
+			if err != nil {
+				return err
+			}
+			for _, a := range allocs {
+				if !a.TerminalStatus() && a.ClientStatus == structs.AllocClientStatusRunning {
+					alloc = a
+					return nil
+				}
+			}
+			return errors.New("alloc not running")
+		})
+		return alloc
+	}
+	waitBlocked := func(job *structs.Job) {
+		t.Helper()
+		eventually(func() error {
+			evals, err := s1.State().EvalsByJob(nil, job.Namespace, job.ID)
+			if err != nil {
+				return err
+			}
+			for _, eval := range evals {
+				if eval.Status == structs.EvalStatusBlocked {
+					return nil
+				}
+			}
+			return errors.New("no blocked eval")
+		})
+		allocs, err := s1.State().AllocsByJob(nil, job.Namespace, job.ID, true)
+		must.NoError(t, err)
+		must.SliceEmpty(t, allocs)
+	}
+	updateReservation := func(allocID string, cpu, mem *int64) *structs.AllocReservation {
+		t.Helper()
+		req := &structs.AllocUpdateReservationRequest{
+			AllocID:   allocID,
+			CpuShares: cpu,
+			MemoryMB:  mem,
+		}
+		var resp structs.AllocUpdateReservationResponse
+		must.NoError(t, c1.ClientRPC("Allocations.UpdateReservation", req, &resp))
+		return resp.Reservation
+	}
+
+	// Place first job holding most of the node.
+	paused := makeJob(pausedCPU, pausedMem)
+	registerJob(paused)
+	original := waitRunningAlloc(paused)
+	must.Eq(t, int64(pausedCPU), c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, int64(pausedMem), c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+
+	as, err := c1.GetAllocState(original.ID)
+	must.NoError(t, err)
+	started := as.TaskStates["web"].StartedAt
+	must.False(t, started.IsZero())
+
+	// Second job does not fit beside the first.
+	filler := makeJob(fillerCPU, fillerMem)
+	registerJob(filler)
+	waitBlocked(filler)
+
+	// Releasing CPU and memory via client RPC updates client gauges
+	// immediately and propagates to the server to unblock the second job.
+	res := updateReservation(original.ID, new(int64(0)), new(int64(10)))
+	must.Eq(t, &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(10))}, res)
+	must.Eq(t, 0, c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, 10, c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+
+	fillerAlloc := waitRunningAlloc(filler)
+	must.Eq(t, c1.NodeID(), fillerAlloc.NodeID)
+
+	// Restore original reservation; node is now over-reserved.
+	res = updateReservation(original.ID, nil, nil)
+	must.Nil(t, res)
+	must.Eq(t, int64(pausedCPU+fillerCPU), c1.getAllocatedResources(c1.Node()).Flattened.Cpu.CpuShares)
+	must.Eq(t, int64(pausedMem+fillerMem), c1.getAllocatedResources(c1.Node()).Flattened.Memory.MemoryMB)
+
+	// Wait for restoration to propagate to server state.
+	eventually(func() error {
+		out, err := s1.State().AllocByID(nil, original.ID)
+		if err != nil {
+			return err
+		}
+		if out.Reservation != nil {
+			return fmt.Errorf("server still has reservation %v", out.Reservation)
+		}
+		return nil
+	})
+
+	// Task was never restarted and AllocatedResources never changed.
+	as, err = c1.GetAllocState(original.ID)
+	must.NoError(t, err)
+	must.Eq(t, structs.AllocClientStatusRunning, as.ClientStatus)
+	must.Eq(t, started, as.TaskStates["web"].StartedAt)
+	must.Eq(t, 0, as.TaskStates["web"].Restarts)
+	must.True(t, as.TaskStates["web"].FinishedAt.IsZero())
+	out, err := s1.State().AllocByID(nil, original.ID)
+	must.NoError(t, err)
+	must.Eq(t, original.AllocatedResources, out.AllocatedResources)
+
+	// Even a small job is blocked while the node is over-reserved.
+	small := makeJob(smallCPU, smallMem)
+	registerJob(small)
+	waitBlocked(small)
 }

@@ -4117,6 +4117,7 @@ func (s *StateStore) nestedUpdateAllocFromClient(txn *txn, index uint64,
 	copyAlloc.ClientDescription = alloc.ClientDescription
 	copyAlloc.TaskStates = alloc.TaskStates
 	copyAlloc.NetworkStatus = alloc.NetworkStatus
+	copyAlloc.Reservation = alloc.Reservation.Copy()
 
 	// The client can only set its deployment health and timestamp, so just take
 	// those
@@ -4331,6 +4332,9 @@ func (s *StateStore) upsertAllocsImpl(index uint64, allocs []*structs.Allocation
 
 			// Keep the clients task states
 			alloc.TaskStates = exist.TaskStates
+
+			// The scheduler's copy may be stale; keep the client-owned reservation.
+			alloc.Reservation = exist.Reservation
 
 			// If the scheduler is marking this allocation as lost or unknown we do not
 			// want to reuse the status of the existing allocation.

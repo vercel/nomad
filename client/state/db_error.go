@@ -59,6 +59,14 @@ func (m *ErrDB) PutNetworkStatus(allocID string, ns *structs.AllocNetworkStatus,
 	return fmt.Errorf("Error!")
 }
 
+func (m *ErrDB) GetReservation(allocID string) (*structs.AllocReservation, error) {
+	return nil, fmt.Errorf("Error!")
+}
+
+func (m *ErrDB) PutReservation(allocID string, res *structs.AllocReservation) error {
+	return fmt.Errorf("Error!")
+}
+
 func (m *ErrDB) PutAcknowledgedState(allocID string, state *arstate.State, opts ...WriteOption) error {
 	return fmt.Errorf("Error!")
 }

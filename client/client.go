@@ -1081,6 +1081,17 @@ func (c *Client) SignalAllocation(allocID, task, signal string) error {
 	return ar.Signal(task, signal)
 }
 
+// UpdateAllocReservation overrides the CPU and memory the scheduler counts for
+// the given allocation without changing its runtime limits.
+func (c *Client) UpdateAllocReservation(allocID string, cpuShares, memoryMB *int64) (*structs.AllocReservation, error) {
+	ar, err := c.getAllocRunner(allocID)
+	if err != nil {
+		return nil, err
+	}
+
+	return ar.SetReservation(cpuShares, memoryMB)
+}
+
 // PauseAllocation sets the pause state of the given task for the allocation.
 func (c *Client) PauseAllocation(allocID, task string, scheduleState structs.TaskScheduleState) error {
 	ar, err := c.getAllocRunner(allocID)
@@ -2383,6 +2394,7 @@ func (c *Client) AllocStateUpdated(alloc *structs.Allocation) {
 	stripped.ClientDescription = alloc.ClientDescription
 	stripped.DeploymentStatus = alloc.DeploymentStatus
 	stripped.NetworkStatus = alloc.NetworkStatus
+	stripped.Reservation = alloc.Reservation
 
 	c.pendingUpdates.add(stripped)
 }
@@ -2447,6 +2459,7 @@ func (c *Client) allocSync() {
 						DeploymentStatus:  update.DeploymentStatus,
 						TaskStates:        update.TaskStates,
 						NetworkStatus:     update.NetworkStatus,
+						Reservation:       update.Reservation,
 					})
 				}
 			}
@@ -3453,12 +3466,13 @@ func (c *Client) getAllocatedResources(selfNode *structs.Node) *structs.Comparab
 	allocatedDeviceMbits := make(map[string]int)
 	for _, ar := range c.getAllocRunners() {
 		alloc := ar.Alloc()
-		if alloc.ServerTerminalStatus() || ar.AllocState().ClientTerminalStatus() {
+		allocState := ar.AllocState()
+		if alloc.ServerTerminalStatus() || allocState.ClientTerminalStatus() {
 			continue
 		}
 
 		// Add the resources
-		allocated.Add(alloc.AllocatedResources.Comparable())
+		allocated.Add(alloc.ComparableReservationWith(allocState.Reservation))
 
 		// Add the used network
 		if alloc.AllocatedResources != nil {

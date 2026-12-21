@@ -6,6 +6,7 @@ package agent
 import (
 	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/go-msgpack/v2/codec"
 	"github.com/hashicorp/nomad/acl"
+	"github.com/hashicorp/nomad/api"
 	"github.com/hashicorp/nomad/ci"
 	"github.com/hashicorp/nomad/client/allocdir"
 	cstructs "github.com/hashicorp/nomad/client/structs"
@@ -31,6 +33,7 @@ import (
 	"github.com/hashicorp/nomad/testutil"
 	"github.com/shoenig/test"
 	"github.com/shoenig/test/must"
+	"github.com/shoenig/test/wait"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1203,4 +1206,137 @@ func mockStreamingRpcHandler(t *testing.T, payloads [][]byte) func(io.ReadWriteC
 		}
 		test.NoError(t, conn.Close())
 	}
+}
+
+func TestHTTP_AllocUpdateReservation(t *testing.T) {
+	ci.Parallel(t)
+	httpTest(t, nil, func(s *TestAgent) {
+		state := s.Agent.server.State()
+		testutil.WaitForResult(func() (bool, error) {
+			n, err := state.NodeByID(nil, s.Agent.client.NodeID())
+			if err != nil || n == nil || n.Status != structs.NodeStatusReady {
+				return false, errors.New("node not ready")
+			}
+			return true, nil
+		}, func(err error) {
+			t.Fatalf("node not ready: %v", err)
+		})
+
+		job := mock.Job()
+		job.TaskGroups[0].Count = 1
+		job.TaskGroups[0].Tasks[0].Driver = "mock_driver"
+		job.TaskGroups[0].Tasks[0].Config = map[string]any{"run_for": "10m"}
+		alloc := mock.Alloc() // 500 MHz, 256 MB
+		alloc.JobID = job.ID
+		alloc.Job = job
+		alloc.NodeID = s.Agent.client.NodeID()
+
+		must.NoError(t, state.UpsertJobSummary(998, mock.JobSummary(alloc.JobID)))
+		must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, job))
+		must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(func() error {
+				as, err := s.Agent.client.GetAllocState(alloc.ID)
+				if err != nil {
+					return err
+				}
+				if as.ClientStatus != structs.AllocClientStatusRunning {
+					return fmt.Errorf("status %s", as.ClientStatus)
+				}
+				return nil
+			}),
+			wait.Timeout(10*time.Second),
+			wait.Gap(50*time.Millisecond),
+		))
+
+		put := func(id string, body *api.AllocReservation) (*api.AllocReservation, error) {
+			req, err := http.NewRequest(http.MethodPut, "/v1/client/allocation/"+id+"/reservation", encodeReq(body))
+			must.NoError(t, err)
+			respW := httptest.NewRecorder()
+			obj, err := s.Server.ClientAllocRequest(respW, req)
+			if err != nil {
+				return nil, err
+			}
+
+			buf, err := json.Marshal(obj)
+			must.NoError(t, err)
+			var out struct{ Reservation *api.AllocReservation }
+			must.NoError(t, json.Unmarshal(buf, &out))
+			return out.Reservation, nil
+		}
+
+		// Reduce via HTTP handler.
+		out, err := put(alloc.ID, &api.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(64))})
+		must.NoError(t, err)
+		must.NotNil(t, out)
+		must.Eq(t, 0, *out.CpuShares)
+		must.Eq(t, 64, *out.MemoryMB)
+
+		// Wait for client sync to propagate to server; then detail and list
+		// endpoints both report the reservation while AllocatedResources stays intact.
+		must.Wait(t, wait.InitialSuccess(
+			wait.ErrorFunc(func() error {
+				req, err := http.NewRequest(http.MethodGet, "/v1/allocation/"+alloc.ID, nil)
+				if err != nil {
+					return err
+				}
+				obj, err := s.Server.AllocSpecificRequest(httptest.NewRecorder(), req)
+				if err != nil {
+					return err
+				}
+				buf, err := json.Marshal(obj)
+				if err != nil {
+					return err
+				}
+				var detail api.Allocation
+				if err := json.Unmarshal(buf, &detail); err != nil {
+					return err
+				}
+				if detail.Reservation == nil || detail.Reservation.MemoryMB == nil || *detail.Reservation.MemoryMB != 64 {
+					return fmt.Errorf("detail reservation not yet synced: %+v", detail.Reservation)
+				}
+				must.Eq(t, out, detail.Reservation)
+				must.Eq(t, 500, detail.AllocatedResources.Tasks["web"].Cpu.CpuShares)
+				return nil
+			}),
+			wait.Timeout(10*time.Second),
+			wait.Gap(50*time.Millisecond),
+		))
+
+		req, err := http.NewRequest(http.MethodGet, "/v1/allocations", nil)
+		must.NoError(t, err)
+		obj, err := s.Server.AllocsRequest(httptest.NewRecorder(), req)
+		must.NoError(t, err)
+		buf, err := json.Marshal(obj)
+		must.NoError(t, err)
+		var list []*api.AllocationListStub
+		must.NoError(t, json.Unmarshal(buf, &list))
+		must.Len(t, 1, list)
+		must.Eq(t, out, list[0].Reservation)
+
+		// Restore via the Go API client.
+		apiClient := s.APIClient()
+		restored, err := apiClient.Allocations().UpdateReservation(alloc.ID, nil, nil)
+		must.NoError(t, err)
+		must.Nil(t, restored)
+
+		// Invalid values return 400.
+		_, err = put(alloc.ID, &api.AllocReservation{CpuShares: new(int64(501))})
+		code, _, ok := structs.CodeFromRPCCodedErr(err)
+		must.True(t, ok, must.Sprintf("got: %v", err))
+		must.Eq(t, http.StatusBadRequest, code)
+
+		// Unknown allocations return 404.
+		_, err = put(uuid.Generate(), &api.AllocReservation{CpuShares: new(int64(10))})
+		var codedErr HTTPCodedError
+		must.True(t, errors.As(err, &codedErr), must.Sprintf("got: %v", err))
+		must.Eq(t, http.StatusNotFound, codedErr.Code())
+
+		// Only POST and PUT are allowed.
+		req, err = http.NewRequest(http.MethodGet, "/v1/client/allocation/"+alloc.ID+"/reservation", nil)
+		must.NoError(t, err)
+		_, err = s.Server.ClientAllocRequest(httptest.NewRecorder(), req)
+		must.ErrorContains(t, err, ErrInvalidMethod)
+	})
 }
