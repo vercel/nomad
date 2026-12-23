@@ -92,6 +92,9 @@ var (
 	// stored under
 	allocNetworkStatusKey = []byte("network_status")
 
+	// allocReservationKey is the key *structs.AllocReservation is stored under.
+	allocReservationKey = []byte("reservation")
+
 	// acknowledgedStateKey is the key *arstate.State is stored under
 	acknowledgedStateKey = []byte("acknowledged_state")
 
@@ -426,6 +429,55 @@ func (s *BoltStateDB) GetNetworkStatus(allocID string) (*structs.AllocNetworkSta
 	}
 
 	return entry.NetworkStatus, nil
+}
+
+// reservationEntry wraps values for Reservation keys.
+type reservationEntry struct {
+	Reservation *structs.AllocReservation
+}
+
+// PutReservation stores an allocation's Reservation or returns an error.
+func (s *BoltStateDB) PutReservation(allocID string, res *structs.AllocReservation) error {
+	return s.db.Update(func(tx *boltdd.Tx) error {
+		allocBkt, err := getAllocationBucket(tx, allocID)
+		if err != nil {
+			return err
+		}
+		entry := reservationEntry{
+			Reservation: res,
+		}
+		return allocBkt.Put(allocReservationKey, &entry)
+	})
+}
+
+// GetReservation retrieves an allocation's Reservation or returns an error.
+func (s *BoltStateDB) GetReservation(allocID string) (*structs.AllocReservation, error) {
+	var entry reservationEntry
+
+	err := s.db.View(func(tx *boltdd.Tx) error {
+		allAllocsBkt := tx.Bucket(allocationsBucketName)
+		if allAllocsBkt == nil {
+			return nil
+		}
+
+		allocBkt := allAllocsBkt.Bucket([]byte(allocID))
+		if allocBkt == nil {
+			return nil
+		}
+
+		return allocBkt.Get(allocReservationKey, &entry)
+	})
+
+	// It's valid for this field to be nil/missing
+	if boltdd.IsErrNotFound(err) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return entry.Reservation, nil
 }
 
 // PutAcknowledgedState stores an allocation's last acknowledged state or

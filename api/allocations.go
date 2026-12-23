@@ -198,6 +198,31 @@ func (a *Allocations) Stop(alloc *Allocation, q *QueryOptions) (*AllocStopRespon
 	return &resp, err
 }
 
+// UpdateReservation replaces the CPU and memory the scheduler counts for a
+// running allocation, without changing its runtime limits. The update is
+// applied on the client hosting the allocation and propagated to the servers
+// on the next allocation update.
+func (a *Allocations) UpdateReservation(allocID string, reservation *AllocReservation, q *QueryOptions) (*AllocReservation, error) {
+	if reservation == nil {
+		reservation = &AllocReservation{}
+	}
+	var resp struct {
+		Reservation *AllocReservation
+	}
+	_, err := a.client.putQuery("/v1/client/allocation/"+allocID+"/reservation", reservation, &resp, q)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Reservation, nil
+}
+
+// AllocReservation overrides the CPU and memory the scheduler counts for an
+// allocation. A nil field counts the full amount originally allocated.
+type AllocReservation struct {
+	CpuShares *int64
+	MemoryMB  *int64
+}
+
 // AllocStopResponse is the response to an `AllocStopRequest`
 type AllocStopResponse struct {
 	// EvalID is the id of the follow up evalution for the rescheduled alloc.
@@ -265,6 +290,7 @@ type Allocation struct {
 	Resources             *Resources
 	TaskResources         map[string]*Resources
 	AllocatedResources    *AllocatedResources
+	Reservation           *AllocReservation
 	Services              map[string]string
 	Metrics               *AllocationMetric
 	DesiredStatus         string
@@ -329,6 +355,7 @@ func (a *Allocation) Stub() *AllocationListStub {
 		NodeName:              a.NodeName,
 		JobID:                 a.JobID,
 		TaskGroup:             a.TaskGroup,
+		Reservation:           a.Reservation,
 		DesiredStatus:         a.DesiredStatus,
 		DesiredDescription:    a.DesiredDescription,
 		ClientStatus:          a.ClientStatus,
@@ -390,6 +417,7 @@ type AllocationListStub struct {
 	JobVersion            uint64
 	TaskGroup             string
 	AllocatedResources    *AllocatedResources `json:",omitempty"`
+	Reservation           *AllocReservation   `json:",omitempty"`
 	DesiredStatus         string
 	DesiredDescription    string
 	ClientStatus          string

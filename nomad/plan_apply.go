@@ -878,11 +878,35 @@ func evaluateNodePlan(snap *state.StateSnapshot, plan *structs.Plan, nodeID stri
 		remove = append(remove, updated...)
 	}
 	proposed := structs.RemoveAllocs(existingAlloc, remove)
-	proposed = append(proposed, plan.NodeAllocation[nodeID]...)
+	proposed = append(proposed, withStoredReservations(existingAlloc, plan.NodeAllocation[nodeID])...)
 
 	// Check if these allocations fit
 	fit, reason, _, err := structs.AllocsFit(node, proposed, nil, true)
 	return fit, reason, err
+}
+
+// withStoredReservations returns the planned allocations, but with the server state's
+// reservation for each allocation since the plan can be stale.
+func withStoredReservations(existing, planned []*structs.Allocation) []*structs.Allocation {
+	stored := make(map[string]*structs.Allocation, len(existing))
+	for _, alloc := range existing {
+		stored[alloc.ID] = alloc
+	}
+
+	out := make([]*structs.Allocation, len(planned))
+	for i, alloc := range planned {
+		out[i] = alloc
+		exist, ok := stored[alloc.ID]
+		if !ok || alloc.Reservation.Equal(exist.Reservation) {
+			continue
+		}
+		// Copy, so the plan itself is not changed.
+		updated := new(structs.Allocation)
+		*updated = *alloc
+		updated.Reservation = exist.Reservation
+		out[i] = updated
+	}
+	return out
 }
 
 // The plan is only valid for disconnected nodes if it only contains
