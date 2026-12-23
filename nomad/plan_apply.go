@@ -885,9 +885,8 @@ func evaluateNodePlan(snap *state.StateSnapshot, plan *structs.Plan, nodeID stri
 	return fit, reason, err
 }
 
-// withStoredReservations returns the planned allocations, each with the
-// reservation held in state. The scheduler's copy may be stale, and plan apply
-// keeps the stored one.
+// withStoredReservations returns the planned allocations, but with the server state's
+// reservation for each allocation since the plan can be stale.
 func withStoredReservations(existing, planned []*structs.Allocation) []*structs.Allocation {
 	stored := make(map[string]*structs.Allocation, len(existing))
 	for _, alloc := range existing {

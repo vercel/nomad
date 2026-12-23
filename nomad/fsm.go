@@ -1078,6 +1078,9 @@ func (n *nomadFSM) applyAllocClientUpdate(msgType structs.MessageType, buf []byt
 			}
 		}
 
+		// If the alloc update was terminal (completed or failed) OR if the alloc was
+		// released (resources required lowered due to i.e. IDLE), we should retry
+		// blocked evaluations since there may be capacity now.
 		if terminal || released {
 			nodeID := alloc.NodeID
 			if nodeID == "" && updated != nil {
