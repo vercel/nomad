@@ -1565,6 +1565,13 @@ func TestClientAllocations_UpdateReservation(t *testing.T) {
 	err := msgpackrpc.CallWithCodec(codec, "ClientAllocations.UpdateReservation", req, &resp)
 	must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
 
+	// alloc-lifecycle without node write -> permission denied at server.
+	lifecycleToken := mock.CreatePolicyAndToken(t, s.State(), 1003, "alloc-lifecycle",
+		mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle}))
+	req.AuthToken = lifecycleToken.SecretID
+	err = msgpackrpc.CallWithCodec(codec, "ClientAllocations.UpdateReservation", req, &resp)
+	must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+
 	// Valid token forwards to client and returns updated reservation.
 	req.AuthToken = root.SecretID
 	must.NoError(t, msgpackrpc.CallWithCodec(codec, "ClientAllocations.UpdateReservation", req, &resp))

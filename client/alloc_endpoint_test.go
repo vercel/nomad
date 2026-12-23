@@ -1627,9 +1627,40 @@ func TestAllocations_UpdateReservation_ACL(t *testing.T) {
 		must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
 	}
 
-	// Token with alloc-lifecycle succeeds.
-	validToken := mock.CreatePolicyAndToken(t, server.State(), 1005, "alloc-lifecycle",
-		mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle}))
+	lifecyclePolicy := mock.NamespacePolicy(nstructs.DefaultNamespace, "", []string{acl.NamespaceCapabilityAllocLifecycle})
+
+	// alloc-lifecycle without node write -> permission denied.
+	{
+		token := mock.CreatePolicyAndToken(t, server.State(), 1005, "alloc-lifecycle", lifecyclePolicy)
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(50)),
+			MemoryMB:  new(int64(64)),
+		}
+		req.AuthToken = token.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+	}
+
+	// Node write without alloc-lifecycle -> permission denied.
+	{
+		token := mock.CreatePolicyAndToken(t, server.State(), 1007, "node-write",
+			mock.NodePolicy(acl.PolicyWrite))
+		req := &nstructs.AllocUpdateReservationRequest{
+			AllocID:   alloc.ID,
+			CpuShares: new(int64(50)),
+			MemoryMB:  new(int64(64)),
+		}
+		req.AuthToken = token.SecretID
+		var resp nstructs.AllocUpdateReservationResponse
+		err := client.ClientRPC("Allocations.UpdateReservation", req, &resp)
+		must.True(t, nstructs.IsErrPermissionDenied(err), must.Sprintf("got: %v", err))
+	}
+
+	// Token with alloc-lifecycle and node write succeeds.
+	validToken := mock.CreatePolicyAndToken(t, server.State(), 1009, "alloc-lifecycle-node-write",
+		lifecyclePolicy+"\n"+mock.NodePolicy(acl.PolicyWrite))
 	{
 		req := &nstructs.AllocUpdateReservationRequest{
 			AllocID:   alloc.ID,
