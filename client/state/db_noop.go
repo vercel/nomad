@@ -51,14 +51,6 @@ func (n NoopDB) PutNetworkStatus(allocID string, ds *structs.AllocNetworkStatus,
 	return nil
 }
 
-func (n NoopDB) GetReservation(allocID string) (*structs.AllocReservation, error) {
-	return nil, nil
-}
-
-func (n NoopDB) PutReservation(allocID string, res *structs.AllocReservation) error {
-	return nil
-}
-
 func (n NoopDB) PutAcknowledgedState(allocID string, state *arstate.State, opts ...WriteOption) error {
 	return nil
 }

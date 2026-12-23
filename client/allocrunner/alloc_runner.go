@@ -39,7 +39,6 @@ import (
 	"github.com/hashicorp/nomad/client/taskenv"
 	"github.com/hashicorp/nomad/client/vaultclient"
 	"github.com/hashicorp/nomad/client/widmgr"
-	"github.com/hashicorp/nomad/helper/pointer"
 	"github.com/hashicorp/nomad/helper/users/dynamic"
 	"github.com/hashicorp/nomad/nomad/structs"
 	"github.com/hashicorp/nomad/plugins/device"
@@ -140,10 +139,6 @@ type allocRunner struct {
 	// state is the alloc runner's state
 	state     *state.State
 	stateLock sync.RWMutex
-
-	// clientAllocSendLock keeps a stale client alloc snapshot from being
-	// sent after a newer one. Acquire before stateLock.
-	clientAllocSendLock sync.Mutex
 
 	// lastAcknowledgedState is the alloc runner state that was last
 	// acknowledged by the server (may lag behind ar.state)
@@ -497,15 +492,9 @@ func (ar *allocRunner) Restore() error {
 		return err
 	}
 
-	res, err := ar.stateDB.GetReservation(ar.id)
-	if err != nil {
-		return err
-	}
-
 	ar.stateLock.Lock()
 	ar.state.DeploymentStatus = ds
 	ar.state.NetworkStatus = ns
-	ar.state.Reservation = res
 	ar.stateLock.Unlock()
 
 	states := make(map[string]*structs.TaskState)
@@ -704,7 +693,11 @@ func (ar *allocRunner) handleTaskStateUpdates() {
 
 		ar.taskCoordinator.TaskStateUpdated(states)
 
-		calloc := ar.sendClientAlloc(states)
+		// Get the client allocation
+		calloc := ar.clientAlloc(states)
+
+		// Update the server
+		ar.stateUpdater.AllocStateUpdated(calloc)
 
 		// Broadcast client alloc to listeners
 		ar.allocBroadcaster.Send(calloc)
@@ -854,17 +847,6 @@ func (ar *allocRunner) killTasks() map[string]*structs.TaskState {
 	return states
 }
 
-// sendClientAlloc builds the client alloc from the task states and sends it to
-// the state updater.
-func (ar *allocRunner) sendClientAlloc(taskStates map[string]*structs.TaskState) *structs.Allocation {
-	ar.clientAllocSendLock.Lock()
-	defer ar.clientAllocSendLock.Unlock()
-
-	calloc := ar.clientAlloc(taskStates)
-	ar.stateUpdater.AllocStateUpdated(calloc)
-	return calloc
-}
-
 // clientAlloc takes in the task states and returns an Allocation populated with
 // Client specific fields. Note: this mutates the allocRunner's state to store
 // the taskStates!
@@ -882,10 +864,6 @@ func (ar *allocRunner) clientAlloc(taskStates map[string]*structs.TaskState) *st
 
 	if d := ar.state.DeploymentStatus; d != nil {
 		a.DeploymentStatus = d.Copy()
-	}
-
-	if r := ar.state.Reservation; r != nil {
-		a.Reservation = r.Copy()
 	}
 
 	// Compute the ClientStatus
@@ -1008,59 +986,6 @@ func (ar *allocRunner) NetworkStatus() *structs.AllocNetworkStatus {
 	ar.stateLock.Lock()
 	defer ar.stateLock.Unlock()
 	return ar.state.NetworkStatus.Copy()
-}
-
-// SetReservation overrides the CPU and memory the scheduler counts for this
-// allocation, persists it locally, and emits an allocation state update to
-// propagate the change to the servers.
-func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.AllocReservation, error) {
-	// Hold destroyedLock so a concurrent Destroy cannot delete the stateDB
-	// bucket and then have PutReservation resurrect it.
-	ar.destroyedLock.Lock()
-	if ar.destroyed || ar.destroyLaunched {
-		ar.destroyedLock.Unlock()
-		return nil, fmt.Errorf("%w: allocation %q is terminal", structs.ErrInvalidAllocReservation, ar.id)
-	}
-
-	alloc := ar.Alloc()
-	if err := alloc.ValidateReservation(cpuShares, memoryMB); err != nil {
-		ar.destroyedLock.Unlock()
-		return nil, err
-	}
-	if ar.AllocState().ClientTerminalStatus() {
-		ar.destroyedLock.Unlock()
-		return nil, fmt.Errorf("%w: allocation %q is terminal", structs.ErrInvalidAllocReservation, ar.id)
-	}
-
-	var newRes *structs.AllocReservation
-	if cpuShares != nil || memoryMB != nil {
-		newRes = &structs.AllocReservation{
-			CpuShares: pointer.Copy(cpuShares),
-			MemoryMB:  pointer.Copy(memoryMB),
-		}
-	}
-
-	ar.stateLock.Lock()
-	if ar.state.Reservation.Equal(newRes) {
-		current := ar.state.Reservation.Copy()
-		ar.stateLock.Unlock()
-		ar.destroyedLock.Unlock()
-		return current, nil
-	}
-	if err := ar.stateDB.PutReservation(ar.id, newRes); err != nil {
-		ar.stateLock.Unlock()
-		ar.destroyedLock.Unlock()
-		return nil, err
-	}
-	ar.state.Reservation = newRes
-	ar.stateLock.Unlock()
-	ar.destroyedLock.Unlock()
-
-	// Emit through handleTaskStateUpdates, which also recomputes the client
-	// status from the current task states.
-	ar.TaskStateUpdated()
-
-	return newRes.Copy(), nil
 }
 
 // setIndexes is a helper for forcing alloc state on the alloc runner. This is
@@ -1215,7 +1140,8 @@ func (ar *allocRunner) destroyImpl() {
 	// Stop any running tasks and persist states in case the client is
 	// shutdown before Destroy finishes.
 	states := ar.killTasks()
-	ar.sendClientAlloc(states)
+	calloc := ar.clientAlloc(states)
+	ar.stateUpdater.AllocStateUpdated(calloc)
 
 	// Wait for tasks to exit and postrun hooks to finish
 	<-ar.waitCh
@@ -1592,21 +1518,17 @@ func (ar *allocRunner) Reconnect(update *structs.Allocation) (err error) {
 		states[name] = tr.TaskState()
 	}
 
-	ar.clientAllocSendLock.Lock()
-
 	// Build the client allocation
 	alloc := ar.clientAlloc(states)
 
 	// Update the client state store.
 	err = ar.stateUpdater.PutAllocation(alloc)
 	if err != nil {
-		ar.clientAllocSendLock.Unlock()
 		return
 	}
 
 	// Update the server.
 	ar.stateUpdater.AllocStateUpdated(alloc)
-	ar.clientAllocSendLock.Unlock()
 
 	// Broadcast client alloc to listeners.
 	err = ar.allocBroadcaster.Send(alloc)
@@ -1662,7 +1584,7 @@ func (ar *allocRunner) GetUpdatePriority(a *structs.Allocation) cstructs.AllocUp
 
 	last := ar.lastAcknowledgedState
 	if last == nil {
-		if a.ClientStatus == structs.AllocClientStatusFailed || !a.Reservation.IsEmpty() {
+		if a.ClientStatus == structs.AllocClientStatusFailed {
 			return cstructs.AllocUpdatePriorityUrgent
 		}
 		return cstructs.AllocUpdatePriorityTypical
@@ -1670,8 +1592,6 @@ func (ar *allocRunner) GetUpdatePriority(a *structs.Allocation) cstructs.AllocUp
 
 	switch {
 	case last.ClientStatus != a.ClientStatus:
-		return cstructs.AllocUpdatePriorityUrgent
-	case !last.Reservation.Equal(a.Reservation):
 		return cstructs.AllocUpdatePriorityUrgent
 	case last.ClientDescription != a.ClientDescription:
 		return cstructs.AllocUpdatePriorityTypical

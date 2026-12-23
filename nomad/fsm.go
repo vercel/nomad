@@ -1029,15 +1029,11 @@ func (n *nomadFSM) applyAllocClientUpdate(msgType structs.MessageType, buf []byt
 	ws := memdb.NewWatchSet()
 
 	followupEvalsToCancel := []string{}
-	beforeReservations := make(map[string]*structs.ComparableResources)
 	// Updating the allocs with the job id and task group name
 	for _, alloc := range req.Alloc {
 		if existing, _ := n.state.AllocByID(ws, alloc.ID); existing != nil {
 			alloc.JobID = existing.JobID
 			alloc.TaskGroup = existing.TaskGroup
-			if _, seen := beforeReservations[alloc.ID]; !seen {
-				beforeReservations[alloc.ID] = existing.ComparableReservation()
-			}
 
 			// a reconnecting alloc has a followup eval which will be stuck in
 			// pending, blocking new evals for failure of this alloc. The
@@ -1057,35 +1053,12 @@ func (n *nomadFSM) applyAllocClientUpdate(msgType structs.MessageType, buf []byt
 	// Enqueue any evals that were added by the RPC handler
 	n.handleUpsertedEvals(req.Evals)
 
-	// Unblock evals for the node's computed node class if the client has
-	// finished running an allocation or reduced an allocation's reservation.
+	// Unblock evals for the nodes computed node class if the client has
+	// finished running an allocation.
 	for _, alloc := range req.Alloc {
-		terminal := alloc.ClientStatus == structs.AllocClientStatusComplete ||
-			alloc.ClientStatus == structs.AllocClientStatusFailed
-
-		released := false
-		var updated *structs.Allocation
-		if before, ok := beforeReservations[alloc.ID]; ok {
-			delete(beforeReservations, alloc.ID)
-			if before != nil {
-				updated, _ = n.state.AllocByID(nil, alloc.ID)
-				if updated != nil {
-					if after := updated.ComparableReservation(); after != nil {
-						released = after.Flattened.Cpu.CpuShares < before.Flattened.Cpu.CpuShares ||
-							after.Flattened.Memory.MemoryMB < before.Flattened.Memory.MemoryMB
-					}
-				}
-			}
-		}
-
-		// If the alloc update was terminal (completed or failed) OR if the alloc was
-		// released (resources required lowered due to i.e. IDLE), we should retry
-		// blocked evaluations since there may be capacity now.
-		if terminal || released {
+		if alloc.ClientStatus == structs.AllocClientStatusComplete ||
+			alloc.ClientStatus == structs.AllocClientStatusFailed {
 			nodeID := alloc.NodeID
-			if nodeID == "" && updated != nil {
-				nodeID = updated.NodeID
-			}
 			node, err := n.state.NodeByID(ws, nodeID)
 			if err != nil || node == nil {
 				n.logger.Error("looking up node failed", "node_id", nodeID, "error", err)

@@ -93,35 +93,6 @@ func (a *Allocations) Signal(args *nstructs.AllocSignalRequest, reply *nstructs.
 	return a.c.SignalAllocation(args.AllocID, args.Task, args.Signal)
 }
 
-// UpdateReservation changes the CPU and memory the scheduler counts for a
-// running allocation on this client, without changing its runtime limits.
-func (a *Allocations) UpdateReservation(args *nstructs.AllocUpdateReservationRequest, reply *nstructs.AllocUpdateReservationResponse) error {
-	defer metrics.MeasureSince([]string{"client", "allocations", "update_reservation"}, time.Now())
-
-	alloc, err := a.c.GetAlloc(args.AllocID)
-	if err != nil {
-		return err
-	}
-
-	if aclObj, err := a.c.ResolveToken(args.AuthToken); err != nil {
-		return err
-	} else if !aclObj.AllowNodeWrite() ||
-		!aclObj.AllowNsOp(alloc.Namespace, acl.NamespaceCapabilityAllocLifecycle) {
-		return nstructs.ErrPermissionDenied
-	}
-
-	res, err := a.c.UpdateAllocReservation(args.AllocID, args.CpuShares, args.MemoryMB)
-	if err != nil {
-		if errors.Is(err, nstructs.ErrInvalidAllocReservation) {
-			return nstructs.NewErrRPCCoded(http.StatusBadRequest, err.Error())
-		}
-		return err
-	}
-
-	reply.Reservation = res
-	return nil
-}
-
 func (a *Allocations) SetPauseState(args *nstructs.AllocPauseRequest, reply *nstructs.GenericResponse) error {
 	defer metrics.MeasureSince([]string{"client", "allocations", "pause_set"}, time.Now())
 

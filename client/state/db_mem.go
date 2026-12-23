@@ -32,9 +32,6 @@ type MemDB struct {
 	networkStatus map[string]*structs.AllocNetworkStatus
 
 	// alloc_id -> value
-	reservation map[string]*structs.AllocReservation
-
-	// alloc_id -> value
 	acknowledgedState map[string]*arstate.State
 
 	// alloc_id -> value
@@ -83,7 +80,6 @@ func NewMemDB(logger hclog.Logger) *MemDB {
 		allocs:             make(map[string]*structs.Allocation),
 		deployStatus:       make(map[string]*structs.AllocDeploymentStatus),
 		networkStatus:      make(map[string]*structs.AllocNetworkStatus),
-		reservation:        make(map[string]*structs.AllocReservation),
 		acknowledgedState:  make(map[string]*arstate.State),
 		localTaskState:     make(map[string]map[string]*state.LocalState),
 		taskState:          make(map[string]map[string]*structs.TaskState),
@@ -146,19 +142,6 @@ func (m *MemDB) PutNetworkStatus(allocID string, ns *structs.AllocNetworkStatus,
 	m.mu.Lock()
 	m.networkStatus[allocID] = ns
 	defer m.mu.Unlock()
-	return nil
-}
-
-func (m *MemDB) GetReservation(allocID string) (*structs.AllocReservation, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.reservation[allocID].Copy(), nil
-}
-
-func (m *MemDB) PutReservation(allocID string, res *structs.AllocReservation) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.reservation[allocID] = res.Copy()
 	return nil
 }
 
@@ -289,7 +272,6 @@ func (m *MemDB) DeleteAllocationBucket(allocID string, _ ...WriteOption) error {
 	defer m.mu.Unlock()
 
 	delete(m.allocs, allocID)
-	delete(m.reservation, allocID)
 	delete(m.taskState, allocID)
 	delete(m.localTaskState, allocID)
 	delete(m.identities, allocID)

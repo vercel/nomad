@@ -598,17 +598,3 @@ func TestAllocations_Services(t *testing.T) {
 	t.Skip("needs to be implemented")
 	// TODO(jrasell) add tests once registration process is in place.
 }
-
-func TestAllocation_Stub_Reservation(t *testing.T) {
-	testutil.Parallel(t)
-
-	alloc := &Allocation{
-		ID: "alloc",
-		Reservation: &AllocReservation{
-			CpuShares: pointerOf(int64(0)),
-			MemoryMB:  pointerOf(int64(128)),
-		},
-	}
-	must.Eq(t, alloc.Reservation, alloc.Stub().Reservation)
-	must.Nil(t, (&Allocation{ID: "alloc"}).Stub().Reservation)
-}

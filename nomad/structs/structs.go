@@ -1175,24 +1175,6 @@ type AllocSignalRequest struct {
 	QueryOptions
 }
 
-// AllocUpdateReservationRequest replaces an allocation's Reservation on the
-// client agent hosting the allocation.
-type AllocUpdateReservationRequest struct {
-	AllocID string
-
-	// Nil restores the full allocated amount.
-	CpuShares *int64
-	MemoryMB  *int64
-
-	QueryOptions
-}
-
-// AllocUpdateReservationResponse returns the allocation's reservation after
-// the update is applied on the client.
-type AllocUpdateReservationResponse struct {
-	Reservation *AllocReservation
-}
-
 // AllocPauseRequest is used to set the pause state of a task in an allocation.
 type AllocPauseRequest struct {
 	AllocID       string

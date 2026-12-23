@@ -71,7 +71,11 @@ func (a *allocHealthSetter) SetHealth(healthy, isDeploy bool, trackerTaskEvents 
 		states[name] = tr.TaskState()
 	}
 
-	calloc := a.ar.sendClientAlloc(states)
+	// Build the client allocation
+	calloc := a.ar.clientAlloc(states)
+
+	// Update the server
+	a.ar.stateUpdater.AllocStateUpdated(calloc)
 
 	// Broadcast client alloc to listeners
 	a.ar.allocBroadcaster.Send(calloc)

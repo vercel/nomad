@@ -546,39 +546,3 @@ func TestStateDB_Upgrade(t *testing.T) {
 		require.NoError(t, db.Upgrade())
 	})
 }
-
-func TestStateDB_Reservation(t *testing.T) {
-	ci.Parallel(t)
-
-	testDB(t, func(t *testing.T, db StateDB) {
-		alloc := mock.Alloc()
-
-		// Missing reservation returns nil without error.
-		got, err := db.GetReservation(alloc.ID)
-		must.NoError(t, err)
-		must.Nil(t, got)
-
-		// Put and get back.
-		want := &structs.AllocReservation{
-			CpuShares: new(int64(0)),
-			MemoryMB:  new(int64(64)),
-		}
-		must.NoError(t, db.PutReservation(alloc.ID, want))
-		got, err = db.GetReservation(alloc.ID)
-		must.NoError(t, err)
-		must.Eq(t, want, got)
-
-		// Clearing with nil works.
-		must.NoError(t, db.PutReservation(alloc.ID, nil))
-		got, err = db.GetReservation(alloc.ID)
-		must.NoError(t, err)
-		must.Nil(t, got)
-
-		// Bucket deletion cleans up reservation.
-		must.NoError(t, db.PutReservation(alloc.ID, want))
-		must.NoError(t, db.DeleteAllocationBucket(alloc.ID))
-		got, err = db.GetReservation(alloc.ID)
-		must.NoError(t, err)
-		must.Nil(t, got)
-	})
-}
