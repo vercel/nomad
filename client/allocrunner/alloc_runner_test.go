@@ -3074,3 +3074,86 @@ func TestAllocRunner_SetReservation_PersistRestoreReconnect(t *testing.T) {
 	must.NoError(t, err)
 	must.Nil(t, persisted)
 }
+
+// blockingStateUpdater holds an armed AllocStateUpdated call open until
+// release is closed.
+type blockingStateUpdater struct {
+	MockStateUpdater
+
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingStateUpdater) AllocStateUpdated(alloc *structs.Allocation) {
+	if b.armed.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	b.MockStateUpdater.AllocStateUpdated(alloc)
+}
+
+func TestAllocRunner_SetReservation_StaleHealthUpdateDoesNotOverwrite(t *testing.T) {
+	ci.Parallel(t)
+
+	alloc := mock.BatchAlloc()
+	task := alloc.Job.TaskGroups[0].Tasks[0]
+	task.Driver = "mock_driver"
+	task.Config["run_for"] = "30s"
+
+	conf, cleanup := testAllocRunnerConfig(t, alloc)
+	defer cleanup()
+	updater := &blockingStateUpdater{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	conf.StateUpdater = updater
+
+	runner, err := NewAllocRunner(conf)
+	must.NoError(t, err)
+	defer destroy(runner)
+	go runner.Run()
+
+	testutil.WaitForResult(func() (bool, error) {
+		allocState := runner.AllocState()
+		return allocState.ClientStatus == structs.AllocClientStatusRunning, fmt.Errorf("status: %s", allocState.ClientStatus)
+	}, func(err error) {
+		t.Fatalf("alloc not running: %v", err)
+	})
+
+	reduced := &structs.AllocReservation{CpuShares: new(int64(0)), MemoryMB: new(int64(64))}
+	_, err = runner.SetReservation(reduced.CpuShares, reduced.MemoryMB)
+	must.NoError(t, err)
+	testutil.WaitForResult(func() (bool, error) {
+		last := updater.Last()
+		return last != nil && reduced.Equal(last.Reservation), fmt.Errorf("reduced reservation not sent")
+	}, func(err error) {
+		t.Fatal(err)
+	})
+
+	// The health update snapshots the reduced reservation, then stalls
+	// before the updater records it.
+	updater.armed.Store(true)
+	healthDone := make(chan struct{})
+	go func() {
+		defer close(healthDone)
+		(&allocHealthSetter{runner.(*allocRunner)}).SetHealth(true, false, nil)
+	}()
+	<-updater.entered
+
+	_, err = runner.SetReservation(nil, nil)
+	must.NoError(t, err)
+
+	// Give the restored reservation's update time to overtake the stalled
+	// health update, which it must not do.
+	time.Sleep(200 * time.Millisecond)
+	close(updater.release)
+	<-healthDone
+
+	testutil.WaitForResult(func() (bool, error) {
+		last := updater.Last()
+		return last.Reservation == nil, fmt.Errorf("last update still carries reservation %+v", last.Reservation)
+	}, func(err error) {
+		t.Fatal(err)
+	})
+}

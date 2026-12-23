@@ -141,6 +141,10 @@ type allocRunner struct {
 	state     *state.State
 	stateLock sync.RWMutex
 
+	// clientAllocSendLock keeps a stale client alloc snapshot from being
+	// sent after a newer one. Acquire before stateLock.
+	clientAllocSendLock sync.Mutex
+
 	// lastAcknowledgedState is the alloc runner state that was last
 	// acknowledged by the server (may lag behind ar.state)
 	lastAcknowledgedState *state.State
@@ -700,11 +704,7 @@ func (ar *allocRunner) handleTaskStateUpdates() {
 
 		ar.taskCoordinator.TaskStateUpdated(states)
 
-		// Get the client allocation
-		calloc := ar.clientAlloc(states)
-
-		// Update the server
-		ar.stateUpdater.AllocStateUpdated(calloc)
+		calloc := ar.sendClientAlloc(states)
 
 		// Broadcast client alloc to listeners
 		ar.allocBroadcaster.Send(calloc)
@@ -852,6 +852,17 @@ func (ar *allocRunner) killTasks() map[string]*structs.TaskState {
 	}
 
 	return states
+}
+
+// sendClientAlloc builds the client alloc from the task states and sends it to
+// the state updater.
+func (ar *allocRunner) sendClientAlloc(taskStates map[string]*structs.TaskState) *structs.Allocation {
+	ar.clientAllocSendLock.Lock()
+	defer ar.clientAllocSendLock.Unlock()
+
+	calloc := ar.clientAlloc(taskStates)
+	ar.stateUpdater.AllocStateUpdated(calloc)
+	return calloc
 }
 
 // clientAlloc takes in the task states and returns an Allocation populated with
@@ -1045,9 +1056,8 @@ func (ar *allocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.Allo
 	ar.stateLock.Unlock()
 	ar.destroyedLock.Unlock()
 
-	// Emit through handleTaskStateUpdates so all AllocStateUpdated snapshots
-	// are serialized and a concurrent task-state update cannot overwrite a
-	// newer reservation in pendingUpdates.
+	// Emit through handleTaskStateUpdates, which also recomputes the client
+	// status from the current task states.
 	ar.TaskStateUpdated()
 
 	return newRes.Copy(), nil
@@ -1205,8 +1215,7 @@ func (ar *allocRunner) destroyImpl() {
 	// Stop any running tasks and persist states in case the client is
 	// shutdown before Destroy finishes.
 	states := ar.killTasks()
-	calloc := ar.clientAlloc(states)
-	ar.stateUpdater.AllocStateUpdated(calloc)
+	ar.sendClientAlloc(states)
 
 	// Wait for tasks to exit and postrun hooks to finish
 	<-ar.waitCh
@@ -1583,17 +1592,21 @@ func (ar *allocRunner) Reconnect(update *structs.Allocation) (err error) {
 		states[name] = tr.TaskState()
 	}
 
+	ar.clientAllocSendLock.Lock()
+
 	// Build the client allocation
 	alloc := ar.clientAlloc(states)
 
 	// Update the client state store.
 	err = ar.stateUpdater.PutAllocation(alloc)
 	if err != nil {
+		ar.clientAllocSendLock.Unlock()
 		return
 	}
 
 	// Update the server.
 	ar.stateUpdater.AllocStateUpdated(alloc)
+	ar.clientAllocSendLock.Unlock()
 
 	// Broadcast client alloc to listeners.
 	err = ar.allocBroadcaster.Send(alloc)
