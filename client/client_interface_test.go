@@ -173,3 +173,7 @@ func (ar *emptyAllocRunner) SetTaskPauseState(taskName string, ps structs.TaskSc
 func (ar *emptyAllocRunner) GetTaskPauseState(taskName string) (structs.TaskScheduleState, error) {
 	return "", nil
 }
+
+func (ar *emptyAllocRunner) SetReservation(cpuShares, memoryMB *int64) (*structs.AllocReservation, error) {
+	return nil, nil
+}

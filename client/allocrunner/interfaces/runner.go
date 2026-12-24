@@ -53,6 +53,7 @@ type AllocRunner interface {
 	GetAllocDir() allocdir.Interface
 	SetTaskPauseState(taskName string, ps structs.TaskScheduleState) error
 	GetTaskPauseState(taskName string) (structs.TaskScheduleState, error)
+	SetReservation(cpuShares, memoryMB *int64) (*structs.AllocReservation, error)
 }
 
 // TaskStateHandler exposes a handler to be called when a task's state changes

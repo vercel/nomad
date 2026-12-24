@@ -145,6 +145,62 @@ func (a *ClientAllocations) Signal(args *structs.AllocSignalRequest, reply *stru
 	return NodeRpc(state.Session, "Allocations.Signal", args, reply)
 }
 
+// UpdateReservation forwards a reservation update to the client hosting the
+// allocation.
+func (a *ClientAllocations) UpdateReservation(args *structs.AllocUpdateReservationRequest, reply *structs.AllocUpdateReservationResponse) error {
+	args.QueryOptions.AllowStale = true
+
+	authErr := a.srv.Authenticate(nil, args)
+
+	// Potentially forward to a different region.
+	if done, err := a.srv.forward("ClientAllocations.UpdateReservation", args, args, reply); done {
+		return err
+	}
+	a.srv.MeasureRPCRate("client_allocations", structs.RateMetricWrite, args)
+	if authErr != nil {
+		return structs.ErrPermissionDenied
+	}
+	defer metrics.MeasureSince([]string{"nomad", "client_allocations", "update_reservation"}, time.Now())
+
+	// Verify the arguments.
+	if args.AllocID == "" {
+		return errors.New("missing AllocID")
+	}
+
+	// Find the allocation.
+	snap, err := a.srv.State().Snapshot()
+	if err != nil {
+		return err
+	}
+
+	alloc, err := getAlloc(snap, args.AllocID)
+	if err != nil {
+		return err
+	}
+
+	if aclObj, err := a.srv.ResolveACL(args); err != nil {
+		return err
+	} else if !aclObj.AllowNodeWrite() ||
+		!aclObj.AllowNsOp(alloc.Namespace, acl.NamespaceCapabilityAllocLifecycle) {
+		return structs.ErrPermissionDenied
+	}
+
+	// Make sure Node is valid and new enough to support RPC.
+	_, err = getNodeForRpc(snap, alloc.NodeID)
+	if err != nil {
+		return err
+	}
+
+	// Get the connection to the client.
+	state, ok := a.srv.getNodeConn(alloc.NodeID)
+	if !ok {
+		return findNodeConnAndForward(a.srv, alloc.NodeID, "ClientAllocations.UpdateReservation", args, reply)
+	}
+
+	// Make the RPC.
+	return NodeRpc(state.Session, "Allocations.UpdateReservation", args, reply)
+}
+
 func (a *ClientAllocations) SetPauseState(args *structs.AllocPauseRequest, reply *structs.GenericResponse) error {
 	args.QueryOptions.AllowStale = true
 	authErr := a.srv.Authenticate(nil, args)

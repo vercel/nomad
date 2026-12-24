@@ -82,6 +82,12 @@ func (c *OperatorClientStateCommand) Run(args []string) int {
 			return 1
 		}
 
+		reservation, err := db.GetReservation(allocID)
+		if err != nil {
+			c.Ui.Error(fmt.Sprintf("failed to get reservation for %s: %v", allocID, err))
+			return 1
+		}
+
 		volumes, err := db.GetAllocVolumes(allocID)
 		if err != nil {
 			c.Ui.Error(fmt.Sprintf("failed to get volumes for %s: %v", allocID, err))
@@ -128,6 +134,7 @@ func (c *OperatorClientStateCommand) Run(args []string) int {
 			DeployStatus: deployState,
 			Identities:   identities,
 			Networks:     networks,
+			Reservation:  reservation,
 			Volumes:      volumes,
 			Tasks:        tasks,
 		}
@@ -165,6 +172,7 @@ type clientStateAlloc struct {
 	DeployStatus any
 	Identities   any
 	Networks     any
+	Reservation  any
 	Volumes      any
 	Tasks        map[string]*taskState
 }

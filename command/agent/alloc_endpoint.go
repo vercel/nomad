@@ -245,6 +245,8 @@ func (s *HTTPServer) ClientAllocRequest(resp http.ResponseWriter, req *http.Requ
 		return s.allocSignal(allocID, resp, req)
 	case "pause":
 		return s.allocPause(allocID, resp, req)
+	case "reservation":
+		return s.allocUpdateReservation(allocID, resp, req)
 	}
 
 	return nil, CodedError(404, resourceNotFoundErr)
@@ -400,6 +402,52 @@ func (s *HTTPServer) allocSignal(allocID string, resp http.ResponseWriter, req *
 	}
 
 	return reply, rpcErr
+}
+
+func (s *HTTPServer) allocUpdateReservation(allocID string, resp http.ResponseWriter, req *http.Request) (any, error) {
+	if !(req.Method == http.MethodPost || req.Method == http.MethodPut) {
+		return nil, CodedError(http.StatusMethodNotAllowed, ErrInvalidMethod)
+	}
+
+	var body structs.AllocReservation
+	if err := decodeBody(req, &body); err != nil {
+		return nil, CodedError(http.StatusBadRequest, err.Error())
+	}
+
+	args := structs.AllocUpdateReservationRequest{
+		AllocID:   allocID,
+		CpuShares: body.CpuShares,
+		MemoryMB:  body.MemoryMB,
+	}
+	s.parse(resp, req, &args.QueryOptions.Region, &args.QueryOptions)
+
+	// Determine the handler to use
+	useLocalClient, useClientRPC, useServerRPC := s.rpcHandlerForAlloc(allocID)
+
+	// Make the RPC
+	var reply structs.AllocUpdateReservationResponse
+	var rpcErr error
+	if useLocalClient {
+		rpcErr = s.agent.Client().ClientRPC("Allocations.UpdateReservation", &args, &reply)
+	} else if useClientRPC {
+		rpcErr = s.agent.Client().RPC("ClientAllocations.UpdateReservation", &args, &reply)
+	} else if useServerRPC {
+		rpcErr = s.agent.Server().RPC("ClientAllocations.UpdateReservation", &args, &reply)
+	} else {
+		rpcErr = CodedError(http.StatusBadRequest, "No local Node and node_id not provided")
+	}
+
+	if rpcErr != nil {
+		if structs.IsErrNoNodeConn(rpcErr) ||
+			structs.IsErrUnknownAllocation(rpcErr) ||
+			structs.IsErrUnknownNode(rpcErr) ||
+			structs.IsErrUnknownMethod(rpcErr) ||
+			strings.Contains(rpcErr.Error(), "can't find method") {
+			rpcErr = CodedError(http.StatusNotFound, rpcErr.Error())
+		}
+	}
+
+	return &reply, rpcErr
 }
 
 func (s *HTTPServer) allocPause(allocID string, resp http.ResponseWriter, req *http.Request) (interface{}, error) {

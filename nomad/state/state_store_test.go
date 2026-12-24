@@ -10404,3 +10404,102 @@ func nextIndex(s *StateStore) uint64 {
 	index++
 	return index
 }
+
+func TestStateStore_UpdateAllocsFromClient_Reservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc() // 500 MHz, 256 MB
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	i := func(v int64) *int64 { return &v }
+	get := func() *structs.Allocation {
+		out, err := state.AllocByID(nil, alloc.ID)
+		must.NoError(t, err)
+		return out
+	}
+
+	// Client sets reservation.
+	update := alloc.Copy()
+	update.ClientStatus = structs.AllocClientStatusRunning
+	update.Reservation = &structs.AllocReservation{CpuShares: i(50), MemoryMB: i(64)}
+	must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, 1001, structs.AllocUpdateRequest{
+		Alloc: []*structs.Allocation{update},
+	}))
+
+	out := get()
+	must.Eq(t, &structs.AllocReservation{CpuShares: i(50), MemoryMB: i(64)}, out.Reservation)
+	must.Eq(t, out.Reservation, out.Stub(nil).Reservation)
+	must.Eq(t, alloc.AllocatedResources, out.AllocatedResources)
+	must.Eq(t, 50, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 64, out.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// Client zeroes reservation.
+	update = alloc.Copy()
+	update.ClientStatus = structs.AllocClientStatusRunning
+	update.Reservation = &structs.AllocReservation{CpuShares: i(0), MemoryMB: i(0)}
+	must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, 1002, structs.AllocUpdateRequest{
+		Alloc: []*structs.Allocation{update},
+	}))
+
+	out = get()
+	must.Eq(t, 0, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 0, out.ComparableReservation().Flattened.Memory.MemoryMB)
+
+	// Client restores reservation by clearing it.
+	update = alloc.Copy()
+	update.ClientStatus = structs.AllocClientStatusRunning
+	update.Reservation = nil
+	must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, 1003, structs.AllocUpdateRequest{
+		Alloc: []*structs.Allocation{update},
+	}))
+
+	out = get()
+	must.Nil(t, out.Reservation)
+	must.Eq(t, 500, out.ComparableReservation().Flattened.Cpu.CpuShares)
+	must.Eq(t, 256, out.ComparableReservation().Flattened.Memory.MemoryMB)
+}
+
+// TestStateStore_UpsertAllocs_KeepsReservation asserts that a plan computed
+// from an older snapshot cannot overwrite the client-owned reservation.
+func TestStateStore_UpsertAllocs_KeepsReservation(t *testing.T) {
+	ci.Parallel(t)
+
+	state := testStateStore(t)
+	alloc := mock.Alloc()
+	must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, alloc.Job))
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1000, []*structs.Allocation{alloc}))
+
+	// The scheduler takes its copy before the client updates the reservation.
+	stale, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	inplace := stale.Copy()
+
+	want := &structs.AllocReservation{CpuShares: new(int64(50)), MemoryMB: new(int64(64))}
+	clientUpdate := alloc.Copy()
+	clientUpdate.ClientStatus = structs.AllocClientStatusRunning
+	clientUpdate.Reservation = want.Copy()
+	must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, 1001, structs.AllocUpdateRequest{
+		Alloc: []*structs.Allocation{clientUpdate},
+	}))
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1002, []*structs.Allocation{inplace}))
+	out, err := state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Eq(t, want, out.Reservation)
+
+	// And a copy taken while reduced cannot undo a restoration.
+	inplace = out.Copy()
+	clientUpdate = alloc.Copy()
+	clientUpdate.ClientStatus = structs.AllocClientStatusRunning
+	clientUpdate.Reservation = nil
+	must.NoError(t, state.UpdateAllocsFromClient(structs.MsgTypeTestSetup, 1003, structs.AllocUpdateRequest{
+		Alloc: []*structs.Allocation{clientUpdate},
+	}))
+
+	must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1004, []*structs.Allocation{inplace}))
+	out, err = state.AllocByID(nil, alloc.ID)
+	must.NoError(t, err)
+	must.Nil(t, out.Reservation)
+}
