@@ -28,6 +28,7 @@ func TestMemoryFingerprint(t *testing.T) {
 
 	assertNodeAttributeContains(t, response.Attributes, "memory.totalbytes")
 	must.Positive(t, response.NodeResources.Memory.MemoryMB)
+	must.Eq(t, response.NodeResources.Memory.MemoryMB, response.NodeResources.Memory.PhysicalMemoryMB)
 }
 
 func TestMemoryFingerprint_Override(t *testing.T) {
@@ -48,4 +49,10 @@ func TestMemoryFingerprint_Override(t *testing.T) {
 
 	assertNodeAttributeContains(t, response.Attributes, "memory.totalbytes")
 	must.Eq(t, response.NodeResources.Memory.MemoryMB, int64(memoryMB))
+
+	// The override does not replace what the host reports.
+	var host FingerprintResponse
+	must.NoError(t, f.Fingerprint(&FingerprintRequest{Config: &config.Config{}, Node: node}, &host))
+	must.Eq(t, host.NodeResources.Memory.PhysicalMemoryMB, response.NodeResources.Memory.PhysicalMemoryMB)
+	must.Eq(t, host.NodeResources.Memory.SwapMB, response.NodeResources.Memory.SwapMB)
 }

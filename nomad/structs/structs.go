@@ -3421,6 +3421,10 @@ func NodeNetworksEquals(n1, n2 []*NodeNetworkResource) bool {
 type NodeMemoryResources struct {
 	// MemoryMB is the total available memory on the node
 	MemoryMB int64
+	// PhysicalMemoryMB is the host's total RAM, no overcommit.
+	PhysicalMemoryMB int64
+	// SwapMB is the total swap space available on the host.
+	SwapMB int64
 }
 
 func (n *NodeMemoryResources) Merge(o *NodeMemoryResources) {
@@ -3430,6 +3434,10 @@ func (n *NodeMemoryResources) Merge(o *NodeMemoryResources) {
 
 	if o.MemoryMB != 0 {
 		n.MemoryMB = o.MemoryMB
+	}
+	if o.PhysicalMemoryMB != 0 {
+		n.PhysicalMemoryMB = o.PhysicalMemoryMB
+		n.SwapMB = o.SwapMB
 	}
 }
 
@@ -3442,11 +3450,9 @@ func (n *NodeMemoryResources) Equal(o *NodeMemoryResources) bool {
 		return false
 	}
 
-	if n.MemoryMB != o.MemoryMB {
-		return false
-	}
-
-	return true
+	return n.MemoryMB == o.MemoryMB &&
+		n.PhysicalMemoryMB == o.PhysicalMemoryMB &&
+		n.SwapMB == o.SwapMB
 }
 
 // NodeDiskResources captures the disk resources of the node

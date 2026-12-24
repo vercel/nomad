@@ -599,7 +599,12 @@ type NodeCpuResources struct {
 }
 
 type NodeMemoryResources struct {
+	// MemoryMB is the memory advertised to the scheduler, including overcommit.
 	MemoryMB int64
+	// PhysicalMemoryMB is the host's total RAM, no overcommit.
+	PhysicalMemoryMB int64
+	// SwapMB is the total swap space available on the host.
+	SwapMB int64
 }
 
 type NodeDiskResources struct {
