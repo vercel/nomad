@@ -47,14 +47,32 @@ func (f *MemoryFingerprint) Fingerprint(req *FingerprintRequest, resp *Fingerpri
 		resp.AddAttribute("memory.totalbytes", fmt.Sprintf("%d", totalMemory))
 
 		memoryMB := totalMemory / bytesInMB
+		physicalMemoryMB, swapMB := f.hostMemoryMB()
 		resp.NodeResources = &structs.NodeResources{
 			Memory: structs.NodeMemoryResources{
-				MemoryMB: memoryMB,
+				MemoryMB:         memoryMB,
+				PhysicalMemoryMB: physicalMemoryMB,
+				SwapMB:           swapMB,
 			},
 		}
 	}
 
 	return nil
+}
+
+// hostMemoryMB returns the host's RAM and swap.
+func (f *MemoryFingerprint) hostMemoryMB() (physicalMemoryMB, swapMB int64) {
+	memInfo, err := mem.VirtualMemory()
+	if err != nil {
+		f.logger.Warn("error reading physical memory", "error", err)
+		return 0, 0
+	}
+	swapInfo, err := mem.SwapMemory()
+	if err != nil {
+		f.logger.Warn("error reading swap", "error", err)
+		return 0, 0
+	}
+	return int64(memInfo.Total) / bytesInMB, int64(swapInfo.Total) / bytesInMB
 }
 
 // Reload is a no-op but implements ReloadableFingerprint

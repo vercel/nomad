@@ -1002,16 +1002,20 @@ func (a *Allocation) ComparableReservation() *ComparableResources {
 // reservation override applied.
 func (a *Allocation) ComparableReservationWith(reservation *AllocReservation) *ComparableResources {
 	c := a.AllocatedResources.Comparable()
-	if c == nil || reservation == nil {
-		return c
+	reservation.applyTo(c)
+	return c
+}
+
+func (r *AllocReservation) applyTo(c *ComparableResources) {
+	if c == nil || r == nil {
+		return
 	}
-	if cpu := reservation.CpuShares; cpu != nil && *cpu < c.Flattened.Cpu.CpuShares {
+	if cpu := r.CpuShares; cpu != nil && *cpu < c.Flattened.Cpu.CpuShares {
 		c.Flattened.Cpu.CpuShares = max(*cpu, 0)
 	}
-	if mem := reservation.MemoryMB; mem != nil && *mem < c.Flattened.Memory.MemoryMB {
+	if mem := r.MemoryMB; mem != nil && *mem < c.Flattened.Memory.MemoryMB {
 		c.Flattened.Memory.MemoryMB = max(*mem, 0)
 	}
-	return c
 }
 
 // ValidateReservation checks that the allocation can take the reservation.

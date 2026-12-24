@@ -1159,3 +1159,55 @@ func TestAllocsFit_Reservation(t *testing.T) {
 	must.Eq(t, 1800, used.Flattened.Cpu.CpuShares)
 	must.Eq(t, 1824, used.Flattened.Memory.MemoryMB)
 }
+
+func TestAllocsFit_MemoryHardCap(t *testing.T) {
+	ci.Parallel(t)
+
+	// The paused alloc counts no live memory, so both always pass the
+	// reservation-aware check: 800 MB used of the 1024 MB schedulable.
+	paused := reservationTestAlloc(100, 1024)
+	paused.Reservation = &AllocReservation{MemoryMB: new(int64(0))}
+	other := reservationTestAlloc(100, 800)
+	allocs := []*Allocation{paused, other}
+
+	t.Run("node without host memory is not capped", func(t *testing.T) {
+		fit, dim, _, err := AllocsFit(node2k(), allocs, nil, false)
+		must.NoError(t, err)
+		must.True(t, fit, must.Sprintf("failed for dimension %q", dim))
+	})
+
+	t.Run("paused memory fits in swap", func(t *testing.T) {
+		n := node2k()
+		n.NodeResources.Memory.PhysicalMemoryMB = 2048
+		n.NodeResources.Memory.SwapMB = 1024
+
+		// 1824 MB allocated against 2048 + 1024 - 1024 reserved.
+		fit, dim, used, err := AllocsFit(n, allocs, nil, false)
+		must.NoError(t, err)
+		must.True(t, fit, must.Sprintf("failed for dimension %q", dim))
+		must.Eq(t, 800, used.Flattened.Memory.MemoryMB)
+	})
+
+	t.Run("paused memory exceeding swap is rejected", func(t *testing.T) {
+		n := node2k()
+		n.NodeResources.Memory.PhysicalMemoryMB = 2048
+		n.NodeResources.Memory.SwapMB = 512
+
+		// 1824 MB allocated against 2048 + 512 - 1024 reserved.
+		fit, dim, _, err := AllocsFit(n, allocs, nil, false)
+		must.NoError(t, err)
+		must.False(t, fit)
+		must.Eq(t, "memory hard cap", dim)
+	})
+
+	t.Run("cap ignores the advertised memory override", func(t *testing.T) {
+		n := node2k()
+		n.NodeResources.Memory.MemoryMB = 8192
+		n.NodeResources.Memory.PhysicalMemoryMB = 2048
+
+		fit, dim, _, err := AllocsFit(n, allocs, nil, false)
+		must.NoError(t, err)
+		must.False(t, fit)
+		must.Eq(t, "memory hard cap", dim)
+	})
+}

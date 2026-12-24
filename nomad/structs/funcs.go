@@ -150,6 +150,9 @@ func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevi
 	reservedCores := map[uint16]struct{}{}
 	var coreOverlap bool
 
+	// Memory allocated for the job (regardless of any reductions applied by reservations)
+	var allocatedMemoryMB int64
+
 	hostVolumeClaims := map[string]int{}
 	exclusiveHostVolumeClaims := []string{}
 
@@ -160,7 +163,9 @@ func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevi
 			continue
 		}
 
-		cr := alloc.ComparableReservation()
+		cr := alloc.AllocatedResources.Comparable()
+		allocatedMemoryMB += cr.Flattened.Memory.MemoryMB
+		alloc.Reservation.applyTo(cr)
 		used.Add(cr)
 
 		// Adding the comparable resource unions reserved core sets, need to check if reserved cores overlap
@@ -195,6 +200,20 @@ func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevi
 	available.Subtract(node.ReservedResources.Comparable())
 	if superset, dimension := available.Superset(used); !superset {
 		return false, dimension, used, nil
+	}
+
+	// Reservations can lower the amount of resources an allocation requires
+	// (per the scheduler), but the allocation can reclaim resources at any
+	// time. We must ensure that the full allocated amount of all allocations
+	// will fit in RAM + swap.
+	if memory := node.NodeResources.Memory; memory.PhysicalMemoryMB > 0 {
+		hardCapMB := memory.PhysicalMemoryMB + memory.SwapMB
+		if node.ReservedResources != nil {
+			hardCapMB -= node.ReservedResources.Memory.MemoryMB
+		}
+		if hardCapMB < allocatedMemoryMB {
+			return false, "memory hard cap", used, nil
+		}
 	}
 
 	// Create the network index if missing
