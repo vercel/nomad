@@ -638,7 +638,7 @@ func inplaceUpdate(ctx feasible.Context, eval *structs.Evaluation, job *structs.
 
 		// Attempt to match the task group
 		option := stack.Select(update.TaskGroup,
-			&feasible.SelectOptions{AllocName: update.Alloc.Name})
+			&feasible.SelectOptions{AllocName: update.Alloc.Name, InPlaceAllocation: update.Alloc})
 
 		// Pop the allocation
 		ctx.Plan().PopUpdate(update.Alloc)
@@ -885,7 +885,7 @@ func genericAllocUpdateFn(ctx feasible.Context, stack feasible.Stack, evalID str
 		ctx.Plan().AppendStoppedAlloc(existing, sstructs.StatusAllocInPlace, "", "")
 
 		// Attempt to match the task group
-		option := stack.Select(newTG, &feasible.SelectOptions{AllocName: existing.Name})
+		option := stack.Select(newTG, &feasible.SelectOptions{AllocName: existing.Name, InPlaceAllocation: existing})
 
 		// Pop the allocation
 		ctx.Plan().PopUpdate(existing)
