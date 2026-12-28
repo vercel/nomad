@@ -412,6 +412,21 @@ func (p *planner) applyPlan(plan *structs.Plan, result *structs.PlanResult, snap
 		optimisticReq.EvalID = ""
 
 		nextIdx := p.srv.raft.AppliedIndex() + 1
+
+		// A plan can also reference a job registered after this snapshot was
+		// created. UpsertPlanResults skips new allocations without an error when
+		// their job is missing or stopped, which would hide this plan's resources
+		// from every plan evaluated against the snapshot after it.
+		snapJob, err := snap.JobByID(nil, job.Namespace, job.ID)
+		if err != nil {
+			return future, err
+		}
+		if snapJob == nil || snapJob.Stopped() && !job.Stopped() {
+			if err := snap.UpsertJob(structs.JobRegisterRequestType, nextIdx, nil, job.Copy()); err != nil {
+				return future, err
+			}
+		}
+
 		if err := snap.UpsertPlanResults(structs.ApplyPlanResultsRequestType, nextIdx, &optimisticReq); err != nil {
 			return future, err
 		}
