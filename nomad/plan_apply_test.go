@@ -1663,3 +1663,98 @@ func TestPlanApply_EvalNodePlan_StaleReservation(t *testing.T) {
 		})
 	}
 }
+
+// TestPlanApply_applyPlan_StaleSnapshotJob asserts that a plan for a job the
+// optimistic snapshot does not know as running still reserves its resources
+// for the plans evaluated after it.
+func TestPlanApply_applyPlan_StaleSnapshotJob(t *testing.T) {
+	ci.Parallel(t)
+
+	testCases := []struct {
+		name string
+		// seed prepares the state the optimistic snapshot is taken from
+		seed func(*testing.T, *Server, *structs.Job)
+	}{
+		{
+			name: "job missing from snapshot",
+			seed: func(*testing.T, *Server, *structs.Job) {},
+		},
+		{
+			name: "job stopped in snapshot",
+			seed: func(t *testing.T, srv *Server, job *structs.Job) {
+				stopped := job.Copy()
+				stopped.Stop = true
+				must.NoError(t, srv.State().UpsertJob(
+					structs.MsgTypeTestSetup, srv.raft.AppliedIndex(), nil, stopped))
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, cleanup := TestServer(t, func(c *Config) { c.NumSchedulers = 0 })
+			defer cleanup()
+			testutil.WaitForKeyring(t, srv.RPC, srv.Region())
+
+			node := mock.Node()
+			testRegisterNode(t, srv, node)
+
+			// Two allocations of different jobs that claim the same port
+			newAlloc := func() *structs.Allocation {
+				alloc := mock.BatchAlloc()
+				alloc.NodeID = node.ID
+				alloc.AllocatedResources.Tasks["web"].Networks = nil
+				alloc.AllocatedResources.Shared.Networks = nil
+				alloc.AllocatedResources.Shared.Ports = structs.AllocatedPorts{
+					{Label: "http", Value: 20000, HostIP: "192.168.0.100"},
+				}
+				return alloc
+			}
+			first, second := newAlloc(), newAlloc()
+			tc.seed(t, srv, first.Job)
+
+			snap, err := srv.State().Snapshot()
+			must.NoError(t, err)
+
+			// Register the jobs in canonical state after taking the snapshot
+			for _, alloc := range []*structs.Allocation{first, second} {
+				must.NoError(t, srv.State().UpsertJob(
+					structs.MsgTypeTestSetup, srv.raft.AppliedIndex(), nil, alloc.Job))
+			}
+
+			pool := NewEvaluatePool(workerPoolSize, workerPoolBufferSize)
+			defer pool.Shutdown()
+
+			newPlan := func(alloc *structs.Allocation) *structs.Plan {
+				return &structs.Plan{
+					Job:            alloc.Job,
+					JobInfo:        &structs.PlanJobTuple{Namespace: alloc.Namespace, ID: alloc.JobID},
+					NodeAllocation: map[string][]*structs.Allocation{node.ID: {alloc}},
+				}
+			}
+
+			plan := newPlan(first)
+			result, err := evaluatePlan(pool, snap, plan, srv.logger)
+			must.NoError(t, err)
+			must.MapContainsKey(t, result.NodeAllocation, node.ID)
+
+			future, err := srv.applyPlan(plan, result, snap)
+			must.NoError(t, err)
+			must.NoError(t, future.Error())
+
+			committed, err := srv.State().AllocByID(nil, first.ID)
+			must.NoError(t, err)
+			must.NotNil(t, committed)
+
+			optimistic, err := snap.AllocByID(nil, first.ID)
+			must.NoError(t, err)
+			must.NotNil(t, optimistic, must.Sprint("expected allocation in optimistic snapshot"))
+
+			// The port is taken, so the second plan must be rejected
+			result, err = evaluatePlan(pool, snap, newPlan(second), srv.logger)
+			must.NoError(t, err)
+			must.MapEmpty(t, result.NodeAllocation)
+			must.Eq(t, []string{node.ID}, result.RejectedNodes)
+		})
+	}
+}
