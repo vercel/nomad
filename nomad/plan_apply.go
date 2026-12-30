@@ -235,7 +235,19 @@ func (p *planner) planApply(maxPipelineDepth int) {
 		// schedulers will refresh and retry.
 		future, err := p.applyPlan(pending.plan, result, snap)
 		if err != nil {
-			p.srv.logger.Error("failed to submit plan", "error", err)
+			if future != nil {
+				// Dispatch succeeded but the snapshot transaction failed. Reconcile
+				// with Raft before evaluating any more placements.
+				if future.Error() == nil {
+					prevPlanResultIndex = max(prevPlanResultIndex, future.Index())
+				}
+				for inFlightPlans > 0 {
+					prevPlanResultIndex = max(prevPlanResultIndex, <-planIndexCh)
+					inFlightPlans--
+				}
+				snap = nil
+			}
+			p.srv.logger.Error("failed to apply plan", "error", err)
 			pending.respond(nil, err)
 			metrics.MeasureSince([]string{"nomad", "plan", "loop"}, loopStart)
 			continue
@@ -310,7 +322,7 @@ func (p *planner) snapshotMinIndex(prevPlanResultIndex, planSnapshotIndex uint64
 }
 
 // applyPlan is used to apply the plan result and to return the alloc index.
-// Returns the raft future, the optimistic index (0 if not applied), and any error.
+// A non-nil future means dispatch succeeded, even if the snapshot update failed.
 func (p *planner) applyPlan(plan *structs.Plan, result *structs.PlanResult, snap *state.StateSnapshot) (raft.ApplyFuture, error) {
 	now := time.Now().UTC()
 	unixNow := now.UnixNano()
@@ -404,15 +416,8 @@ func (p *planner) applyPlan(plan *structs.Plan, result *structs.PlanResult, snap
 	if snap != nil {
 		defer metrics.MeasureSince(metricPlanOptimisiticApply, time.Now())
 
-		// A plan can reference an evaluation registered after this snapshot was
-		// created. Skip the evaluation's ModifyIndex update in the snapshot, where
-		// the evaluation may be absent. The Raft request still performs the update
-		// in canonical state.
-		optimisticReq := req
-		optimisticReq.EvalID = ""
-
 		nextIdx := p.srv.raft.AppliedIndex() + 1
-		if err := snap.UpsertPlanResults(structs.ApplyPlanResultsRequestType, nextIdx, &optimisticReq); err != nil {
+		if err := snap.UpsertPlanResultsOptimistic(nextIdx, req); err != nil {
 			return future, err
 		}
 	}
