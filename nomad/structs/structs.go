@@ -4107,6 +4107,10 @@ func (a *AllocatedCpuResources) Add(delta *AllocatedCpuResources) {
 
 	// add cpu bandwidth
 	a.CpuShares += delta.CpuShares
+	if len(a.ReservedCores) == 0 && len(delta.ReservedCores) == 0 {
+		a.ReservedCores = []uint16{}
+		return
+	}
 
 	// add cpu cores
 	cores := idset.From[uint16](a.ReservedCores)
