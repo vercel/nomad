@@ -8084,6 +8084,41 @@ func (t *Task) IdentityHandle(identity *WorkloadIdentity) *WIHandle {
 	}
 }
 
+// copyTaskConfig copies common driver commands and argument lists directly.
+// Arbitrary driver-specific values require a recursive copy of the config.
+func copyTaskConfig(config map[string]any) map[string]any {
+	if config == nil {
+		return nil
+	}
+	out := make(map[string]any, len(config))
+	for key, value := range config {
+		switch v := value.(type) {
+		case string, bool:
+			out[key] = value
+		case []string:
+			out[key] = slices.Clone(v)
+		case []any:
+			for _, arg := range v {
+				if _, ok := arg.(string); !ok {
+					return deepCopyTaskConfig(config)
+				}
+			}
+			out[key] = slices.Clone(v)
+		default:
+			return deepCopyTaskConfig(config)
+		}
+	}
+	return out
+}
+
+func deepCopyTaskConfig(config map[string]any) map[string]any {
+	copied, err := copystructure.Copy(config)
+	if err != nil {
+		panic(err.Error())
+	}
+	return copied.(map[string]any)
+}
+
 func (t *Task) Copy() *Task {
 	if t == nil {
 		return nil
@@ -8124,11 +8159,7 @@ func (t *Task) Copy() *Task {
 		nt.Artifacts = artifacts
 	}
 
-	if i, err := copystructure.Copy(nt.Config); err != nil {
-		panic(err.Error())
-	} else {
-		nt.Config = i.(map[string]any)
-	}
+	nt.Config = copyTaskConfig(t.Config)
 
 	if t.Templates != nil {
 		templates := make([]*Template, len(t.Templates))
