@@ -21,6 +21,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAllocSubset(t *testing.T) {
+	ci.Parallel(t)
+	as := []*Allocation{{ID: "a"}, {ID: "b"}}
+	must.True(t, AllocSubset(as, nil))
+	must.True(t, AllocSubset(as, []*Allocation{{ID: "b"}}))
+	must.False(t, AllocSubset(as, []*Allocation{{ID: "c"}}))
+	must.False(t, AllocSubset(as, []*Allocation{{ID: "a"}, {ID: "c"}}))
+}
+
 func TestRemoveAllocs(t *testing.T) {
 	ci.Parallel(t)
 

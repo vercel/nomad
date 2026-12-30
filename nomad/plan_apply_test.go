@@ -1179,6 +1179,19 @@ func TestPlanApply_EvalNodePlan_NodeFull_Device(t *testing.T) {
 	require.Equal("device oversubscribed", reason)
 }
 
+func TestPlanApply_ProposedNodeAllocs(t *testing.T) {
+	ci.Parallel(t)
+	as := []*structs.Allocation{{ID: "a"}, {ID: "b"}}
+	next := &structs.Allocation{ID: "c"}
+	p := &structs.Plan{NodeAllocation: map[string][]*structs.Allocation{"n": {next}}}
+	must.Eq(t, []*structs.Allocation{as[0], as[1], next}, proposedNodeAllocs(as, p, "n"))
+	p.NodeUpdate = map[string][]*structs.Allocation{"n": {as[0]}}
+	must.Eq(t, []*structs.Allocation{as[1], next}, proposedNodeAllocs(as, p, "n"))
+	p.NodeUpdate = nil
+	p.NodePreemptions = map[string][]*structs.Allocation{"n": {as[1]}}
+	must.Eq(t, []*structs.Allocation{as[0], next}, proposedNodeAllocs(as, p, "n"))
+}
+
 func TestPlanApply_EvalNodePlan_UpdateExisting(t *testing.T) {
 	ci.Parallel(t)
 	alloc := mock.Alloc()

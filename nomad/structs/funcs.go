@@ -44,6 +44,14 @@ func AllocSubset(allocs []*Allocation, subset []*Allocation) bool {
 	if len(subset) == 0 {
 		return true
 	}
+	if len(subset) == 1 {
+		for _, alloc := range allocs {
+			if alloc.ID == subset[0].ID {
+				return true
+			}
+		}
+		return false
+	}
 	// Convert allocs into a map
 	allocMap := make(map[string]struct{})
 	for _, alloc := range allocs {
