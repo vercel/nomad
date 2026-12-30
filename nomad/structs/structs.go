@@ -3823,10 +3823,15 @@ func (a *AllocatedResources) Comparable() *ComparableResources {
 		return nil
 	}
 
-	c := &ComparableResources{
-		Shared: a.Shared,
+	c := &ComparableResources{Shared: a.Shared}
+	a.addTaskCapacity(c, false)
+	for _, network := range a.Shared.Networks {
+		c.Flattened.Add(&AllocatedTaskResources{Networks: Networks{network}})
 	}
+	return c
+}
 
+func (a *AllocatedResources) addTaskCapacity(c *ComparableResources, fitOnly bool) {
 	// The lifecycle in which a task could run
 	prestartLifecycle := &AllocatedTaskResources{}
 	mainLifecycle := &AllocatedTaskResources{}
@@ -3834,7 +3839,12 @@ func (a *AllocatedResources) Comparable() *ComparableResources {
 
 	for taskName, taskResources := range a.Tasks {
 		taskLifecycle := a.TaskLifecycles[taskName]
-		fungibleTaskResources := taskResources.Copy()
+		var fungibleTaskResources *AllocatedTaskResources
+		if fitOnly {
+			fungibleTaskResources = &AllocatedTaskResources{Cpu: taskResources.Cpu, Memory: taskResources.Memory}
+		} else {
+			fungibleTaskResources = taskResources.Copy()
+		}
 
 		// Reserved cores (and their respective bandwidth) are not fungible,
 		// hence we should always include it as part of the Flattened resources.
@@ -3866,15 +3876,6 @@ func (a *AllocatedResources) Comparable() *ComparableResources {
 
 	// Add the fungible resources
 	c.Flattened.Add(mainLifecycle)
-
-	// Add network resources that are at the task group level
-	for _, network := range a.Shared.Networks {
-		c.Flattened.Add(&AllocatedTaskResources{
-			Networks: []*NetworkResource{network},
-		})
-	}
-
-	return c
 }
 
 // OldTaskResources returns the pre-0.9.0 map of task resources. This

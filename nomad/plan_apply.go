@@ -881,8 +881,7 @@ func evaluateNodePlan(snap *state.StateSnapshot, plan *structs.Plan, nodeID stri
 	proposed = append(proposed, withStoredReservations(existingAlloc, plan.NodeAllocation[nodeID])...)
 
 	// Check if these allocations fit
-	fit, reason, _, err := structs.AllocsFit(node, proposed, nil, true)
-	return fit, reason, err
+	return structs.PlanAllocsFit(node, proposed)
 }
 
 // withStoredReservations returns the planned allocations, but with the server state's

@@ -140,7 +140,16 @@ func (a TerminalByNodeByName) Get(nodeID, name string) (*Allocation, bool) {
 // ensured there are no collisions. If checkDevices is set to true, we check if
 // there is a device oversubscription.
 func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevices bool) (bool, string, *ComparableResources, error) {
-	// Compute the allocs' utilization from zero
+	return allocsFit(node, allocs, netIdx, checkDevices, false)
+}
+
+// PlanAllocsFit checks placement without building a utilization report for scoring.
+func PlanAllocsFit(node *Node, allocs []*Allocation) (bool, string, error) {
+	fit, reason, _, err := allocsFit(node, allocs, nil, true, true)
+	return fit, reason, err
+}
+
+func allocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevices, fitOnly bool) (bool, string, *ComparableResources, error) {
 	used := new(ComparableResources)
 	if node.NodeMaxAllocs != 0 {
 		if node.NodeMaxAllocs < len(allocs) {
@@ -160,7 +169,16 @@ func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevi
 			continue
 		}
 
-		cr := alloc.ComparableReservation()
+		var cr *ComparableResources
+		if fitOnly {
+			// Networks and devices are checked directly against the allocations below.
+			cr = &ComparableResources{}
+			cr.Shared.DiskMB = alloc.AllocatedResources.Shared.DiskMB
+			alloc.AllocatedResources.addTaskCapacity(cr, true)
+			cr.applyReservation(alloc.Reservation)
+		} else {
+			cr = alloc.ComparableReservation()
+		}
 		used.Add(cr)
 
 		// Adding the comparable resource unions reserved core sets, need to check if reserved cores overlap
@@ -215,8 +233,7 @@ func AllocsFit(node *Node, allocs []*Allocation, netIdx *NetworkIndex, checkDevi
 
 	// Check devices and host volumes
 	if checkDevices {
-		accounter := NewDeviceAccounter(node)
-		if accounter.AddAllocs(allocs) {
+		if len(node.NodeResources.Devices) > 0 && NewDeviceAccounter(node).AddAllocs(allocs) {
 			return false, "device oversubscribed", used, nil
 		}
 

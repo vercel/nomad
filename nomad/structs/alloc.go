@@ -1001,7 +1001,10 @@ func (a *Allocation) ComparableReservation() *ComparableResources {
 // ComparableReservationWith returns the allocated resources with the given
 // reservation override applied.
 func (a *Allocation) ComparableReservationWith(reservation *AllocReservation) *ComparableResources {
-	c := a.AllocatedResources.Comparable()
+	return a.AllocatedResources.Comparable().applyReservation(reservation)
+}
+
+func (c *ComparableResources) applyReservation(reservation *AllocReservation) *ComparableResources {
 	if c == nil || reservation == nil {
 		return c
 	}
