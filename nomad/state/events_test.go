@@ -545,6 +545,24 @@ func TestEventsFromChanges_ApplyPlanResultsRequestType(t *testing.T) {
 	}
 }
 
+func TestEventFromChange_AllocationPayload(t *testing.T) {
+	ci.Parallel(t)
+	alloc := mock.Alloc()
+	alloc.SignedIdentities = map[string]string{"web": "test"}
+	alloc.TaskStates = map[string]*structs.TaskState{"web": {State: structs.TaskStateRunning}}
+	want := alloc.Sanitize()
+	want.Job = nil
+
+	event, ok := eventFromChange(memdb.Change{Table: "allocs", After: alloc})
+	must.True(t, ok)
+	got := event.Payload.(*structs.AllocationEvent).Allocation
+	must.Eq(t, want, got)
+	must.NotNil(t, alloc.Job)
+	must.Eq(t, "test", alloc.SignedIdentities["web"])
+	got.TaskStates["web"].State = structs.TaskStateDead
+	must.Eq(t, structs.TaskStateRunning, alloc.TaskStates["web"].State)
+}
+
 func TestEventFromChange_AllocationTimeoutFields(t *testing.T) {
 	ci.Parallel(t)
 	s := TestStateStoreCfg(t, TestStateStorePublisher(t))
