@@ -117,6 +117,11 @@ func (p *planner) planApply(maxPipelineDepth int) {
 	// updates that would be lost on refresh.
 	var inFlightPlans int
 
+	// reconcile is set when the snapshot may hold changes that Raft did not
+	// commit: a write failed, or a dispatched plan failed to apply to the
+	// snapshot.
+	var reconcile bool
+
 	// Setup a worker pool with half the cores, with at least 1
 	poolSize := runtime.NumCPU() / 2
 	if poolSize == 0 {
@@ -146,11 +151,22 @@ func (p *planner) planApply(maxPipelineDepth int) {
 			case idx := <-planIndexCh:
 				inFlightPlans--
 				maxNewIndex = max(maxNewIndex, idx)
+				reconcile = reconcile || idx == 0
 			default:
 				goto DONE_DRAINING // no more ready
 			}
 		}
 	DONE_DRAINING:
+
+		if reconcile {
+			// Wait for the outstanding writes and discard the snapshot before
+			// evaluating any more placements.
+			for inFlightPlans > 0 {
+				maxNewIndex = max(maxNewIndex, <-planIndexCh)
+				inFlightPlans--
+			}
+			snap, reconcile = nil, false
+		}
 
 		inFlightPlans = max(inFlightPlans, 0)
 		metrics.AddSample(metricPlanOutstandingApply, float32(inFlightPlans))
@@ -223,6 +239,7 @@ func (p *planner) planApply(maxPipelineDepth int) {
 			idx := <-planIndexCh
 			inFlightPlans--
 			prevPlanResultIndex = max(prevPlanResultIndex, idx)
+			reconcile = reconcile || idx == 0
 		}
 		metrics.MeasureSince([]string{"nomad", "plan", "wait_raft"}, waitRaftStart)
 
@@ -235,6 +252,14 @@ func (p *planner) planApply(maxPipelineDepth int) {
 		// schedulers will refresh and retry.
 		future, err := p.applyPlan(pending.plan, result, snap)
 		if err != nil {
+			if future != nil {
+				// Dispatch succeeded but the snapshot transaction failed. A write
+				// the FSM rejected publishes no index to wait for.
+				if applyFutureError(future) == nil {
+					prevPlanResultIndex = max(prevPlanResultIndex, future.Index())
+				}
+				reconcile = true
+			}
 			p.srv.logger.Error("failed to submit plan", "error", err)
 			pending.respond(nil, err)
 			metrics.MeasureSince([]string{"nomad", "plan", "loop"}, loopStart)
@@ -310,7 +335,7 @@ func (p *planner) snapshotMinIndex(prevPlanResultIndex, planSnapshotIndex uint64
 }
 
 // applyPlan is used to apply the plan result and to return the alloc index.
-// Returns the raft future, the optimistic index (0 if not applied), and any error.
+// A non-nil future means dispatch succeeded, even if the snapshot update failed.
 func (p *planner) applyPlan(plan *structs.Plan, result *structs.PlanResult, snap *state.StateSnapshot) (raft.ApplyFuture, error) {
 	now := time.Now().UTC()
 	unixNow := now.UnixNano()
@@ -404,15 +429,8 @@ func (p *planner) applyPlan(plan *structs.Plan, result *structs.PlanResult, snap
 	if snap != nil {
 		defer metrics.MeasureSince(metricPlanOptimisiticApply, time.Now())
 
-		// A plan can reference an evaluation registered after this snapshot was
-		// created. Skip the evaluation's ModifyIndex update in the snapshot, where
-		// the evaluation may be absent. The Raft request still performs the update
-		// in canonical state.
-		optimisticReq := req
-		optimisticReq.EvalID = ""
-
 		nextIdx := p.srv.raft.AppliedIndex() + 1
-		if err := snap.UpsertPlanResults(structs.ApplyPlanResultsRequestType, nextIdx, &optimisticReq); err != nil {
+		if err := snap.UpsertPlanResultsOptimistic(nextIdx, req); err != nil {
 			return future, err
 		}
 	}
@@ -476,6 +494,16 @@ func signAllocIdentities(signer claimSigner, job *structs.Job, allocations []*st
 	return nil
 }
 
+// applyFutureError waits for a Raft write and returns the error from Raft or
+// from the FSM.
+func applyFutureError(future raft.ApplyFuture) error {
+	if err := future.Error(); err != nil {
+		return err
+	}
+	err, _ := future.Response().(error)
+	return err
+}
+
 // asyncPlanWait is used to apply and respond to a plan async. indexCh is used
 // to send back the index the plan was applied at or 0 if it could not be
 // applied. This allows the main planning loop to track outstanding plans and
@@ -486,14 +514,15 @@ func (p *planner) asyncPlanWait(indexCh chan<- uint64, future raft.ApplyFuture,
 	defer metrics.MeasureSince(metricPlanWaitForRaft, time.Now())
 
 	// Wait for the plan to apply
-	if err := future.Error(); err != nil {
+	if err := applyFutureError(future); err != nil {
 		p.srv.logger.Error("failed to apply plan", "error", err)
-		pending.respond(nil, err)
-		// Send 0 to indicate failure
+		// Send 0 to indicate failure. The applier must see it before the
+		// submitter can retry.
 		select {
 		case indexCh <- 0:
 		default:
 		}
+		pending.respond(nil, err)
 		return
 	}
 
