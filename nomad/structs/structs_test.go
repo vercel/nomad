@@ -7089,6 +7089,19 @@ func TestComparableResources_Superset(t *testing.T) {
 	}
 }
 
+func TestAllocatedCpuResources_Add(t *testing.T) {
+	ci.Parallel(t)
+	for _, left := range [][]uint16{nil, {}, {3, 1, 3}} {
+		for _, right := range [][]uint16{nil, {}, {2, 1}} {
+			want := idset.From[uint16](left)
+			want.InsertSet(idset.From[uint16](right))
+			got := AllocatedCpuResources{CpuShares: 100, ReservedCores: left}
+			got.Add(&AllocatedCpuResources{CpuShares: 200, ReservedCores: right})
+			require.Equal(t, AllocatedCpuResources{CpuShares: 300, ReservedCores: want.Slice()}, got)
+		}
+	}
+}
+
 func TestAllocatedResources_Comparable_Flattened(t *testing.T) {
 	ci.Parallel(t)
 

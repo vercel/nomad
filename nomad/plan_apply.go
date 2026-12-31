@@ -862,8 +862,18 @@ func evaluateNodePlan(snap *state.StateSnapshot, plan *structs.Plan, nodeID stri
 		return false, "node is not eligible", nil
 	}
 
-	// Determine the proposed allocation by first removing allocations
-	// that are planned evictions and adding the new allocations.
+	proposed := proposedNodeAllocs(existingAlloc, plan, nodeID)
+	return structs.PlanAllocsFit(node, proposed)
+}
+
+// proposedNodeAllocs takes ownership of the node lookup slice after AllocSubset
+// has established that at least one planned allocation is new.
+func proposedNodeAllocs(existingAlloc []*structs.Allocation, plan *structs.Plan, nodeID string) []*structs.Allocation {
+	planned := plan.NodeAllocation[nodeID]
+	if len(planned) == 1 && len(plan.NodeUpdate[nodeID]) == 0 && len(plan.NodePreemptions[nodeID]) == 0 {
+		return append(existingAlloc, planned[0])
+	}
+
 	var remove []*structs.Allocation
 	if update := plan.NodeUpdate[nodeID]; len(update) > 0 {
 		remove = append(remove, update...)
@@ -874,15 +884,9 @@ func evaluateNodePlan(snap *state.StateSnapshot, plan *structs.Plan, nodeID stri
 		remove = append(remove, preempted...)
 	}
 
-	if updated := plan.NodeAllocation[nodeID]; len(updated) > 0 {
-		remove = append(remove, updated...)
-	}
+	remove = append(remove, planned...)
 	proposed := structs.RemoveAllocs(existingAlloc, remove)
-	proposed = append(proposed, withStoredReservations(existingAlloc, plan.NodeAllocation[nodeID])...)
-
-	// Check if these allocations fit
-	fit, reason, _, err := structs.AllocsFit(node, proposed, nil, true)
-	return fit, reason, err
+	return append(proposed, withStoredReservations(existingAlloc, planned)...)
 }
 
 // withStoredReservations returns the planned allocations, but with the server state's

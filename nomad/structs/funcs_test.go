@@ -21,6 +21,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAllocSubset(t *testing.T) {
+	ci.Parallel(t)
+	as := []*Allocation{{ID: "a"}, {ID: "b"}}
+	must.True(t, AllocSubset(as, nil))
+	must.True(t, AllocSubset(as, []*Allocation{{ID: "b"}}))
+	must.False(t, AllocSubset(as, []*Allocation{{ID: "c"}}))
+	must.False(t, AllocSubset(as, []*Allocation{{ID: "a"}, {ID: "c"}}))
+}
+
 func TestRemoveAllocs(t *testing.T) {
 	ci.Parallel(t)
 
@@ -248,6 +257,47 @@ func TestAllocsFit(t *testing.T) {
 	must.Eq(t, 1000, used.Flattened.Cpu.CpuShares)
 	must.Eq(t, []uint16{0}, used.Flattened.Cpu.ReservedCores)
 	must.Eq(t, 1024, used.Flattened.Memory.MemoryMB)
+}
+
+func TestPlanAllocsFit(t *testing.T) {
+	ci.Parallel(t)
+	n := node2k()
+	cpu := int64(400)
+	a := &Allocation{
+		Reservation: &AllocReservation{CpuShares: &cpu},
+		AllocatedResources: &AllocatedResources{
+			Tasks: map[string]*AllocatedTaskResources{
+				"main": {Cpu: AllocatedCpuResources{CpuShares: 1200}},
+				"stop": {Memory: AllocatedMemoryResources{MemoryMB: 500}},
+			},
+			TaskLifecycles: map[string]*TaskLifecycleConfig{"stop": {Hook: TaskLifecycleHookPoststop}},
+			Shared: AllocatedSharedResources{
+				DiskMB: 64, Networks: Networks{{Mode: "host"}},
+				Ports: AllocatedPorts{{HostIP: "10.0.0.1", Value: 29000}},
+			},
+		},
+	}
+	check := func(fits bool, as ...*Allocation) {
+		t.Helper()
+		want, why, _, err := AllocsFit(n, as, nil, true)
+		require.NoError(t, err)
+		require.Equal(t, fits, want, why)
+		got, reason, err := PlanAllocsFit(n, as)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, why, reason)
+	}
+	check(true, a)
+	check(false, a, a)
+	b := a.Copy()
+	b.AllocatedResources.Shared.Ports = AllocatedPorts{{HostIP: "10.0.0.1", Value: 29001}}
+	check(true, a, b)
+	b.AllocatedResources.Tasks["stop"].Memory.MemoryMB = 600
+	check(false, a, b)
+	b.AllocatedResources.Tasks["stop"].Memory.MemoryMB = 500
+	a.AllocatedResources.Tasks["main"].Cpu.ReservedCores = []uint16{1}
+	b.AllocatedResources.Tasks["main"].Cpu.ReservedCores = []uint16{1}
+	check(false, a, b)
 }
 
 func TestAllocsFit_Cores(t *testing.T) {
