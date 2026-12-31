@@ -6,6 +6,7 @@ package nomad
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -1190,6 +1191,133 @@ func TestPlanApply_ProposedNodeAllocs(t *testing.T) {
 	p.NodeUpdate = nil
 	p.NodePreemptions = map[string][]*structs.Allocation{"n": {as[1]}}
 	must.Eq(t, []*structs.Allocation{as[0], next}, proposedNodeAllocs(as, p, "n"))
+}
+
+// TestPlanApply_EvalNodePlan_MatchesAllocsFit checks evaluateNodePlan against
+// AllocsFit on a proposal built from every allocation the plan names.
+func TestPlanApply_EvalNodePlan_MatchesAllocsFit(t *testing.T) {
+	ci.Parallel(t)
+
+	// The node has 96000 MHz, 8192 MB of memory, 102400 MB of disk, 32 cores
+	// and two device instances.
+	type spec struct {
+		cpu, mem, disk int64
+		cores          []uint16
+		port, gpu      int
+		reserveCPU     int64
+	}
+	cases := []struct {
+		name          string
+		noDevices     bool
+		existing      []spec
+		stop, preempt []int
+		place         []spec
+		fit           bool
+		reason        string
+	}{
+		{name: "one fits", existing: []spec{{cpu: 1000, mem: 1024}}, place: []spec{{cpu: 1000, mem: 1024}}, fit: true},
+		{name: "one over cpu", existing: []spec{{cpu: 95500}}, place: []spec{{cpu: 1000}}, reason: "cpu"},
+		{name: "one over memory", existing: []spec{{mem: 8000}}, place: []spec{{mem: 256}}, reason: "memory"},
+		{name: "one over disk", existing: []spec{{disk: 102400}}, place: []spec{{disk: 1}}, reason: "disk"},
+		{name: "one on a reserved core", existing: []spec{{cores: []uint16{1, 2}}}, place: []spec{{cores: []uint16{2, 3}}}, reason: "cores"},
+		{name: "one on a free core", existing: []spec{{cores: []uint16{1, 2}}}, place: []spec{{cores: []uint16{3}}}, fit: true},
+		{name: "one on a used port", existing: []spec{{port: 8080}}, place: []spec{{port: 8080}}, reason: "reserved alloc port collision"},
+		{name: "one on a free port", existing: []spec{{port: 8080}}, place: []spec{{port: 8081}}, fit: true},
+		{name: "one on a used device", existing: []spec{{gpu: 1}}, place: []spec{{gpu: 1}}, reason: "device oversubscribed"},
+		{name: "one on a free device", existing: []spec{{gpu: 1}}, place: []spec{{gpu: 2}}, fit: true},
+		{name: "one on a device the node lacks", noDevices: true, existing: []spec{{gpu: 1}}, place: []spec{{gpu: 1}}, fit: true},
+		{name: "one beside a reduced reservation", existing: []spec{{cpu: 96000, reserveCPU: 1000}}, place: []spec{{cpu: 2000}}, fit: true},
+		{name: "one over a reduced reservation", existing: []spec{{cpu: 96000, reserveCPU: 95000}}, place: []spec{{cpu: 2000}}, reason: "cpu"},
+		{name: "one after a stop", existing: []spec{{mem: 8000}}, stop: []int{0}, place: []spec{{mem: 8000}}, fit: true},
+		{name: "one after a preemption", existing: []spec{{mem: 8000}}, preempt: []int{0}, place: []spec{{mem: 8000}}, fit: true},
+		{name: "one after an unrelated stop", existing: []spec{{mem: 8000}, {mem: 100}}, stop: []int{1}, place: []spec{{mem: 200}}, reason: "memory"},
+		{name: "two fit", existing: []spec{{mem: 1024}}, place: []spec{{mem: 1024}, {mem: 1024}}, fit: true},
+		{name: "two over memory", existing: []spec{{mem: 4096}}, place: []spec{{mem: 2048}, {mem: 2049}}, reason: "memory"},
+		{name: "two on one core", place: []spec{{cores: []uint16{4}}, {cores: []uint16{4}}}, reason: "cores"},
+		{name: "two on one port", place: []spec{{port: 8080}, {port: 8080}}, reason: "reserved alloc port collision"},
+		{name: "two on one device", place: []spec{{gpu: 1}, {gpu: 1}}, reason: "device oversubscribed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := mock.NvidiaNode()
+			node.ReservedResources = nil
+			gpus := node.NodeResources.Devices[0].Instances
+			if tc.noDevices {
+				node.NodeResources.Devices = nil
+			}
+			job := mock.Job()
+			build := func(specs []spec) []*structs.Allocation {
+				out := make([]*structs.Allocation, len(specs))
+				for i, s := range specs {
+					a := mock.Alloc()
+					a.Job, a.JobID, a.NodeID = job, job.ID, node.ID
+					a.AllocatedResources.Shared.DiskMB = s.disk
+					task := a.AllocatedResources.Tasks["web"]
+					task.Networks = nil
+					task.Cpu = structs.AllocatedCpuResources{CpuShares: s.cpu, ReservedCores: s.cores}
+					task.Memory.MemoryMB = s.mem
+					if s.port > 0 {
+						a.AllocatedResources.Shared.Ports = structs.AllocatedPorts{{HostIP: "192.168.0.100", Value: s.port}}
+					}
+					if s.gpu > 0 {
+						task.Devices = []*structs.AllocatedDeviceResource{{
+							Type: "gpu", Vendor: "nvidia", Name: "1080ti", DeviceIDs: []string{gpus[s.gpu-1].ID},
+						}}
+					}
+					if s.reserveCPU > 0 {
+						a.Reservation = &structs.AllocReservation{CpuShares: &s.reserveCPU}
+					}
+					out[i] = a
+				}
+				return out
+			}
+			pick := func(allocs []*structs.Allocation, idx []int) []*structs.Allocation {
+				var out []*structs.Allocation
+				for _, i := range idx {
+					out = append(out, allocs[i])
+				}
+				return out
+			}
+
+			state := testStateStore(t)
+			existing := build(tc.existing)
+			must.NoError(t, state.UpsertJobSummary(998, mock.JobSummary(job.ID)))
+			must.NoError(t, state.UpsertJob(structs.MsgTypeTestSetup, 999, nil, job))
+			must.NoError(t, state.UpsertNode(structs.MsgTypeTestSetup, 1000, node))
+			must.NoError(t, state.UpsertAllocs(structs.MsgTypeTestSetup, 1001, existing))
+			snap, err := state.Snapshot()
+			must.NoError(t, err)
+
+			place := build(tc.place)
+			plan := &structs.Plan{
+				Job:            job,
+				NodeAllocation: map[string][]*structs.Allocation{node.ID: place},
+			}
+			stop, preempt := pick(existing, tc.stop), pick(existing, tc.preempt)
+			if len(stop) > 0 {
+				plan.NodeUpdate = map[string][]*structs.Allocation{node.ID: stop}
+			}
+			if len(preempt) > 0 {
+				plan.NodePreemptions = map[string][]*structs.Allocation{node.ID: preempt}
+			}
+
+			stored, err := snap.AllocsByNodeTerminal(nil, node.ID, false)
+			must.NoError(t, err)
+			must.Len(t, len(existing), stored)
+			full := structs.RemoveAllocs(stored, slices.Concat(stop, preempt, place))
+			full = append(full, withStoredReservations(stored, place)...)
+			wantFit, wantReason, _, err := structs.AllocsFit(node, full, nil, true)
+			must.NoError(t, err)
+
+			fit, reason, err := evaluateNodePlan(snap, plan, node.ID, time.Now)
+			must.NoError(t, err)
+			must.Eq(t, wantFit, fit)
+			must.Eq(t, wantReason, reason)
+			must.Eq(t, tc.fit, fit, must.Sprint(reason))
+			must.StrHasPrefix(t, tc.reason, reason)
+		})
+	}
 }
 
 func TestPlanApply_EvalNodePlan_UpdateExisting(t *testing.T) {
