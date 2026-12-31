@@ -347,15 +347,15 @@ func eventFromChange(change memdb.Change) (structs.Event, bool) {
 		if !ok {
 			return structs.Event{}, false
 		}
-		alloc := after.Sanitize()
+		// Allocation events omit the job. Drop it before Sanitize deep copies the payload.
+		payload := *after
+		payload.Job = nil
+		alloc := payload.Sanitize()
 
 		filterKeys := []string{
 			alloc.JobID,
 			alloc.DeploymentID,
 		}
-
-		// remove job info to help keep size of alloc event down
-		alloc.Job = nil
 
 		allocEvent := &structs.AllocationEvent{Allocation: alloc}
 		if alloc.ClientStatus == structs.AllocClientStatusComplete &&

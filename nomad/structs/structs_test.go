@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/nomad/helper/uuid"
 	psstructs "github.com/hashicorp/nomad/plugins/shared/structs"
 	"github.com/kr/pretty"
+	"github.com/mitchellh/copystructure"
 	"github.com/shoenig/test/must"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2570,6 +2571,49 @@ func TestTask_Validate_Resources(t *testing.T) {
 				must.ErrorContains(t, err, tc.err)
 			}
 		})
+	}
+}
+
+func TestTask_CopyConfig(t *testing.T) {
+	ci.Parallel(t)
+	for _, config := range []map[string]any{
+		nil, {},
+		{"command": "run", "args": []string{"a", "b"}, "flag": true},
+		{"command": "destroy", "args": []any{"a", "b"}},
+		{"args": []string{}, "other": []any{}},
+		{"args": []string(nil), "other": []any(nil)},
+		{"nested": map[string]any{"path": "tmp"}},
+		{"mixed": []any{"a", map[string]any{"path": "tmp"}}},
+	} {
+		want, err := copystructure.Copy(config)
+		must.NoError(t, err)
+		for _, got := range []map[string]any{
+			(&Task{Config: config}).Copy().Config,
+			(&SidecarTask{Config: config}).Copy().Config,
+		} {
+			if !reflect.DeepEqual(want, got) {
+				t.Fatalf("want %#v, got %#v", want, got)
+			}
+			if got == nil {
+				continue
+			}
+			got["command"] = "changed"
+			switch args := got["args"].(type) {
+			case []string:
+				if len(args) > 0 {
+					args[0] = "changed"
+				}
+			case []any:
+				args[0] = "changed"
+			}
+			if nested, ok := got["nested"].(map[string]any); ok {
+				nested["path"] = "changed"
+			}
+			if mixed, ok := got["mixed"].([]any); ok {
+				mixed[1].(map[string]any)["path"] = "changed"
+			}
+			must.Eq(t, want.(map[string]any), config)
+		}
 	}
 }
 

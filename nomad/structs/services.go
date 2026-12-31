@@ -28,7 +28,6 @@ import (
 	"github.com/hashicorp/nomad/helper"
 	"github.com/hashicorp/nomad/helper/args"
 	"github.com/hashicorp/nomad/helper/pointer"
-	"github.com/mitchellh/copystructure"
 )
 
 const (
@@ -1563,11 +1562,7 @@ func (t *SidecarTask) Copy() *SidecarTask {
 	nt.LogConfig = nt.LogConfig.Copy()
 	nt.Meta = maps.Clone(nt.Meta)
 
-	if i, err := copystructure.Copy(nt.Config); err != nil {
-		panic(err.Error())
-	} else {
-		nt.Config = i.(map[string]any)
-	}
+	nt.Config = copyTaskConfig(t.Config)
 
 	if t.KillTimeout != nil {
 		nt.KillTimeout = new(*t.KillTimeout)
